@@ -1,10 +1,11 @@
 import { Repeat } from "solid-js";
 import { css } from "../../styled-system/css";
+import { token } from "../../styled-system/tokens";
+import type { SessionMode } from "../types/index.ts";
 
 interface WaveformMeterProps {
   level: number;
-  mode: "dictate" | "edit";
-  active: boolean;
+  mode: SessionMode;
 }
 
 const BAR_WEIGHTS = [0.36, 0.68, 0.94, 1.0, 0.86, 0.58, 0.32] as const;
@@ -30,10 +31,8 @@ export function WaveformMeter(props: WaveformMeterProps) {
       <Repeat count={BAR_WEIGHTS.length}>
         {(idx) => {
           const barHeight = () => {
-            if (!props.active) return "3px";
             const weight = BAR_WEIGHTS[idx];
-            const wave =
-              0.2 + Math.min(1, props.level * 1.35) * weight * 0.8;
+            const wave = 0.2 + Math.min(1, props.level * 1.35) * weight * 0.8;
             return `${Math.max(3, Math.round(wave * 16))}px`;
           };
           return (
@@ -49,8 +48,8 @@ export function WaveformMeter(props: WaveformMeterProps) {
                 height: barHeight(),
                 "background-color":
                   props.mode === "edit"
-                    ? "var(--colors-accent-edit)"
-                    : "var(--colors-accent-dictate)",
+                    ? token("colors.accent.edit")
+                    : token("colors.accent.dictate"),
               }}
             />
           );

@@ -25,7 +25,7 @@ export default defineConfig({
         }
       : undefined,
     watch: {
-      ignored: ["**/src-tauri/**", "**/asr-worker/**"],
+      ignored: ["**/src-tauri/**"],
     },
   },
   envPrefix: ["VITE_", "TAURI_ENV_*"],

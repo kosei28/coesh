@@ -18,12 +18,8 @@ pub fn setup_tray(app: &App, orch: Arc<AppOrchestrator>) -> tauri::Result<()> {
 
     let menu = Menu::with_items(app, &[&settings_item, &sep, &quit_item])?;
 
-    let icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))
-        .unwrap_or_else(|_| app.default_window_icon().unwrap().clone());
-
     let orch_menu = Arc::clone(&orch);
-    TrayIconBuilder::with_id("koe-tray")
-        .icon_templated(icon)
+    let mut builder = TrayIconBuilder::with_id("koe-tray")
         .tooltip("Koe")
         .menu(&menu)
         .on_menu_event(move |app_handle, event| match event.id.as_ref() {
@@ -34,8 +30,14 @@ pub fn setup_tray(app: &App, orch: Arc<AppOrchestrator>) -> tauri::Result<()> {
                 app_handle.exit(0);
             }
             _ => {}
-        })
-        .build(app)?;
+        });
+    if let Some(icon) = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))
+        .ok()
+        .or_else(|| app.default_window_icon().cloned())
+    {
+        builder = builder.icon_templated(icon);
+    }
+    builder.build(app)?;
 
     Ok(())
 }

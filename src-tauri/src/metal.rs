@@ -16,17 +16,14 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-const KERNEL_SOURCE: &str = include_str!("kernels.metal");
-
-/// A Metal GPU buffer, optionally backed by a zero-copy page-aligned `mmap`.
-/// Field drop order is critical: `raw` is released BEFORE `_backing` is unmapped.
+/// Metal GPU buffer, optionally backed by a zero-copy page-aligned `mmap`.
+/// Field drop order is significant: `raw` must be released before `_backing` is unmapped.
 pub struct MetalBuffer {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     len: usize,
     _backing: Option<Mmap>,
 }
 
-// Apple Metal buffers (`MTLBuffer`) are safe to move between threads when synchronized by our mutex.
 unsafe impl Send for MetalBuffer {}
 unsafe impl Sync for MetalBuffer {}
 
@@ -41,6 +38,11 @@ impl MetalBuffer {
         self.len
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Raw mutable pointer to shared CPU/GPU memory (`StorageModeShared`).
     #[inline]
     pub fn contents_ptr(&self) -> *mut c_void {
@@ -48,7 +50,9 @@ impl MetalBuffer {
     }
 
     /// View shared buffer contents as a typed slice.
-    /// Safety: caller must ensure the GPU is not concurrently mutating the range and alignment holds.
+    ///
+    /// # Safety
+    /// Caller must ensure the GPU is not concurrently mutating the range and alignment holds.
     #[inline]
     pub unsafe fn as_slice<T: Copy>(&self, count: usize) -> &[T] {
         debug_assert!(count * std::mem::size_of::<T>() <= self.len);
@@ -56,9 +60,11 @@ impl MetalBuffer {
     }
 
     /// View shared buffer contents as a mutable typed slice.
-    /// Safety: caller must ensure the GPU is not concurrently accessing the range and alignment holds.
+    ///
+    /// # Safety
+    /// Caller must ensure the GPU is not concurrently accessing the range and alignment holds.
     #[inline]
-    pub unsafe fn as_mut_slice<T: Copy>(&self, count: usize) -> &mut [T] {
+    pub unsafe fn as_mut_slice<T: Copy>(&mut self, count: usize) -> &mut [T] {
         debug_assert!(count * std::mem::size_of::<T>() <= self.len);
         unsafe { std::slice::from_raw_parts_mut(self.contents_ptr().cast::<T>(), count) }
     }
@@ -198,7 +204,7 @@ impl MetalComputeEncoder {
     }
 }
 
-/// Core Metal 4.0 device, command queue, compiled shader library, and pipeline cache.
+/// Metal 4.0 device, command queue, compiled shader library, and specialized pipeline cache.
 pub struct MetalContext {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -210,13 +216,9 @@ unsafe impl Send for MetalContext {}
 unsafe impl Sync for MetalContext {}
 
 impl MetalContext {
-    pub fn new() -> Result<Self> {
-        Self::with_source(KERNEL_SOURCE)
-    }
-
-    pub fn with_source(source: &str) -> Result<Self> {
-        let device = MTLCreateSystemDefaultDevice()
-            .context("No Apple Metal GPU device available")?;
+    pub fn from_source(source: &str) -> Result<Self> {
+        let device =
+            MTLCreateSystemDefaultDevice().context("No Apple Metal GPU device available")?;
         let queue = device
             .newCommandQueue()
             .context("Failed to create Metal command queue")?;
@@ -250,7 +252,7 @@ impl MetalContext {
         Ok(MetalCommandBuffer { raw })
     }
 
-    /// Allocate a `StorageModeShared` Metal buffer of at least 16 bytes.
+    /// Allocate a `StorageModeShared` buffer of at least 16 bytes.
     pub fn alloc_buffer(&self, byte_len: usize) -> Result<MetalBuffer> {
         let len = byte_len.max(16);
         let raw = self
@@ -264,8 +266,7 @@ impl MetalContext {
         })
     }
 
-    /// Allocate a GPU-only `StorageModePrivate` Metal buffer (enables hardware compression,
-    /// avoids CPU cache coherency overhead).
+    /// Allocate a GPU-only `StorageModePrivate` buffer.
     pub fn alloc_private_buffer(&self, byte_len: usize) -> Result<MetalBuffer> {
         let len = byte_len.max(16);
         let raw = self
@@ -279,7 +280,7 @@ impl MetalContext {
         })
     }
 
-    /// Allocate a `StorageModeShared` Metal buffer initialized with `data`.
+    /// Allocate a `StorageModeShared` buffer initialized with `data`.
     pub fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<MetalBuffer> {
         let byte_len = std::mem::size_of_val(data).max(16);
         let buf = self.alloc_buffer(byte_len)?;

@@ -1,24 +1,23 @@
-pub mod anthropic;
-pub mod gguf;
 #[cfg(target_os = "macos")]
-pub mod metal_gemma4;
-pub mod ollama;
+pub mod gemma4;
+pub mod gguf;
 pub mod openai_compat;
 
 use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use async_trait::async_trait;
-use std::sync::atomic::AtomicBool;
+use serde::Serialize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Static instruction used by Dictation Polish mode.
+pub const POLISH_INSTRUCTION: &str = "元の入力内容や語順・話し言葉の雰囲気をそのまま維持しつつ、明らかな音声認識ミス・誤変換の修正と、意味を変えない自然な句読点・記号の調整だけを行ってください。接続詞を補ったり、別の意図のまとまりを読点（、）で無理に一文へ繋いだりせず、不完全な文でも意味の切れ目では句点（。）で区切って構いません。";
 
 #[derive(Debug, Clone)]
 pub struct EditTurn {
     pub instruction: String,
     pub result: String,
 }
-
-/// Static instruction used by Dictation Polish mode (shared by orchestrator & speculative prefill).
-pub const POLISH_INSTRUCTION: &str = "元の入力内容や語順・話し言葉の雰囲気をそのまま維持しつつ、明らかな音声認識ミス・誤変換の修正と、意味を変えない自然な句読点・記号の調整だけを行ってください。接続詞を補ったり、別の意図のまとまりを読点（、）で無理に一文へ繋いだりせず、不完全な文でも意味の切れ目では句点（。）で区切って構いません。";
 
 #[derive(Debug, Clone)]
 pub struct EditRequest {
@@ -27,18 +26,14 @@ pub struct EditRequest {
     pub system_prompt: String,
     pub temperature: f32,
     pub reasoning: bool,
-    /// Soft/hard upper bound on internal thinking tokens when `reasoning == true` (`0` = unlimited).
+    /// Upper bound on internal thinking tokens when `reasoning == true` (`0` = unlimited).
     pub reasoning_budget_tokens: u32,
-    /// Optional reference-only text immediately preceding the cursor/selection in the input field.
     pub context_before: Option<String>,
-    /// Optional reference-only text immediately following the cursor/selection in the input field.
     pub context_after: Option<String>,
-    /// Previous edit turns while the current floating HUD session has remained open.
     pub history: Vec<EditTurn>,
-    /// When `true` (Dictation Polish mode), place the static `<instruction>` BEFORE `<selected_text>`
-    /// so the entire prompt prefix + streaming committed speech can be KV-prefilled while speaking.
+    /// Place `<instruction>` before `<selected_text>` so static polish instructions and streaming
+    /// committed speech can be KV-prefilled while speaking.
     pub instruction_first: bool,
-    /// Cooperative cancellation flag checked per token/chunk so Esc or shortcut interruption aborts immediately.
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -55,6 +50,34 @@ pub enum StreamEvent<'a> {
 
 pub type TokenCallback = Arc<dyn Fn(StreamEvent<'_>) + Send + Sync>;
 
+/// Provider-agnostic prompt state for optional background KV-cache speculative prefill.
+#[derive(Debug, Clone)]
+pub enum SpeculativePrefill {
+    Polish {
+        system_prompt: String,
+        reasoning: bool,
+        context_before: Option<String>,
+        context_after: Option<String>,
+        instruction: String,
+        committed_speech: Option<String>,
+    },
+    Edit {
+        system_prompt: String,
+        reasoning: bool,
+        context_before: Option<String>,
+        context_after: Option<String>,
+        selected_text: String,
+        history: Vec<EditTurn>,
+        committed_instruction: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChatMessage {
+    pub role: &'static str,
+    pub content: String,
+}
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
@@ -63,13 +86,12 @@ pub trait LlmProvider: Send + Sync {
 
     async fn health_check(&self) -> ProviderHealth;
 
-    /// Optional warmup hook for embedded models.
     async fn preload(&self) -> anyhow::Result<()> {
         Ok(())
     }
 
     /// Optional speculative background KV-cache prefill while the user is speaking.
-    async fn prefill_prefix(&self, _prompt_prefix: String) {}
+    async fn prefill_speculative(&self, _spec: SpeculativePrefill) {}
 
     async fn edit_text_stream(
         &self,
@@ -78,29 +100,53 @@ pub trait LlmProvider: Send + Sync {
     ) -> anyhow::Result<EditResult>;
 }
 
-/// Factory for swappable LLM backends.
 pub fn build_llm_provider(cfg: &LlmConfig) -> Arc<dyn LlmProvider> {
-    match cfg.provider.as_str() {
-        "embedded_llama_cpp" => build_embedded_llm(cfg),
-        "ollama" => Arc::new(ollama::OllamaLlmProvider::new(cfg)),
-        "openai_compatible" => Arc::new(openai_compat::OpenAiCompatLlmProvider::new(cfg)),
-        "anthropic" => Arc::new(anthropic::AnthropicLlmProvider::new(cfg)),
-        other => {
-            tracing::warn!("Unknown LLM provider '{other}', falling back to embedded_llama_cpp");
-            build_embedded_llm(cfg)
-        }
+    if cfg.provider == "openai_compatible" {
+        return Arc::new(openai_compat::OpenAiCompatLlmProvider::new(cfg));
     }
-}
-
-fn build_embedded_llm(cfg: &LlmConfig) -> Arc<dyn LlmProvider> {
+    if cfg.provider != "embedded_llama_cpp" {
+        tracing::warn!(
+            provider = %cfg.provider,
+            "Unknown LLM provider, falling back to embedded Gemma 4 Metal 4"
+        );
+    }
     #[cfg(target_os = "macos")]
     {
-        Arc::new(metal_gemma4::EmbeddedGemma4MetalProvider::new(cfg))
+        Arc::new(gemma4::Gemma4MetalLlmProvider::new(cfg))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Arc::new(ollama::OllamaLlmProvider::new(cfg))
+        tracing::warn!("Embedded Metal 4 LLM requires macOS, falling back to openai_compatible");
+        Arc::new(openai_compat::OpenAiCompatLlmProvider::new(cfg))
     }
+}
+
+/// Append `<surrounding_context>...</surrounding_context>\n\n` if either side is non-empty.
+pub fn append_surrounding_context(
+    prompt: &mut String,
+    context_before: Option<&str>,
+    context_after: Option<&str>,
+) -> bool {
+    let before = context_before.filter(|s| !s.trim().is_empty());
+    let after = context_after.filter(|s| !s.trim().is_empty());
+    if before.is_none() && after.is_none() {
+        return false;
+    }
+    prompt.push_str(
+        "<surrounding_context note=\"reference only — match terminology, tone, and continuity, but NEVER repeat or include any of this surrounding text in your output\">\n",
+    );
+    if let Some(b) = before {
+        prompt.push_str("<before>\n");
+        prompt.push_str(b);
+        prompt.push_str("\n</before>\n");
+    }
+    if let Some(a) = after {
+        prompt.push_str("<after>\n");
+        prompt.push_str(a);
+        prompt.push_str("\n</after>\n");
+    }
+    prompt.push_str("</surrounding_context>\n\n");
+    true
 }
 
 pub fn build_edit_user_prompt(
@@ -119,27 +165,8 @@ pub fn build_edit_user_prompt_ordered(
     context_after: Option<&str>,
     instruction_first: bool,
 ) -> String {
-    let before = context_before.filter(|s| !s.trim().is_empty());
-    let after = context_after.filter(|s| !s.trim().is_empty());
-
     let mut prompt = String::with_capacity(selected_text.len() + instruction.len() + 512);
-    let has_ctx = before.is_some() || after.is_some();
-    if has_ctx {
-        prompt.push_str(
-            "<surrounding_context note=\"reference only — match terminology, tone, and continuity, but NEVER repeat or include any of this surrounding text in your output\">\n",
-        );
-        if let Some(b) = before {
-            prompt.push_str("<before>\n");
-            prompt.push_str(b);
-            prompt.push_str("\n</before>\n");
-        }
-        if let Some(a) = after {
-            prompt.push_str("<after>\n");
-            prompt.push_str(a);
-            prompt.push_str("\n</after>\n");
-        }
-        prompt.push_str("</surrounding_context>\n\n");
-    }
+    let has_ctx = append_surrounding_context(&mut prompt, context_before, context_after);
 
     if instruction_first {
         prompt.push_str("<instruction>\n");
@@ -171,18 +198,64 @@ pub fn build_followup_user_prompt(instruction: &str) -> String {
     )
 }
 
-/// Strip outer markdown code fences if the LLM wrapped a plain-text edit when the original selection had none.
+/// Build OpenAI-format chat messages for a single-turn or multi-turn edit request.
+pub fn build_edit_messages(req: &EditRequest) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(req.history.len() * 2 + 2);
+    messages.push(ChatMessage {
+        role: "system",
+        content: req.system_prompt.clone(),
+    });
+    if req.history.is_empty() {
+        messages.push(ChatMessage {
+            role: "user",
+            content: build_edit_user_prompt_ordered(
+                &req.selected_text,
+                &req.instruction,
+                req.context_before.as_deref(),
+                req.context_after.as_deref(),
+                req.instruction_first,
+            ),
+        });
+    } else {
+        for (idx, turn) in req.history.iter().enumerate() {
+            let user_msg = if idx == 0 {
+                build_edit_user_prompt(
+                    &req.selected_text,
+                    &turn.instruction,
+                    req.context_before.as_deref(),
+                    req.context_after.as_deref(),
+                )
+            } else {
+                build_followup_user_prompt(&turn.instruction)
+            };
+            messages.push(ChatMessage {
+                role: "user",
+                content: user_msg,
+            });
+            messages.push(ChatMessage {
+                role: "assistant",
+                content: turn.result.clone(),
+            });
+        }
+        messages.push(ChatMessage {
+            role: "user",
+            content: build_followup_user_prompt(&req.instruction),
+        });
+    }
+    messages
+}
+
+/// Strip outer markdown code fences if the LLM wrapped plain text when the original selection had none.
 pub fn clean_llm_replacement(raw: &str, original_selection: &str) -> String {
     let trimmed = raw.trim();
     if original_selection.contains("```") {
         return trimmed.to_string();
     }
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        if let Some(after_lang) = rest.find('\n').map(|idx| &rest[idx + 1..]) {
-            if let Some(inner) = after_lang.strip_suffix("```") {
-                return inner.trim_matches('\n').to_string();
-            }
-        }
+    if let Some(rest) = trimmed.strip_prefix("```")
+        && let Some(after_lang) = rest.find('\n').map(|idx| &rest[idx + 1..])
+        && let Some(inner) = after_lang.strip_suffix("```")
+    {
+        return inner.trim_matches('\n').to_string();
     }
     trimmed.to_string()
 }
@@ -191,15 +264,92 @@ pub fn clean_llm_replacement(raw: &str, original_selection: &str) -> String {
 mod tests {
     use super::*;
 
+    fn sample_request() -> EditRequest {
+        EditRequest {
+            selected_text: "元のテキスト".to_string(),
+            instruction: "丁寧にして".to_string(),
+            system_prompt: "SYS".to_string(),
+            temperature: 0.0,
+            reasoning: false,
+            reasoning_budget_tokens: 0,
+            context_before: None,
+            context_after: None,
+            history: Vec::new(),
+            instruction_first: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     #[test]
-    fn strips_unwanted_markdown_fences_only_when_original_had_none() {
+    fn append_surrounding_context_handles_empty_and_partial_sides() {
+        let mut buf = String::new();
+        assert!(!append_surrounding_context(&mut buf, Some("   "), None));
+        assert!(buf.is_empty());
+
+        assert!(append_surrounding_context(&mut buf, Some("前文"), None));
+        assert!(buf.contains("<before>\n前文\n</before>"));
+        assert!(!buf.contains("<after>"));
+
+        let mut both = String::new();
+        assert!(append_surrounding_context(&mut both, Some("前"), Some("後")));
+        assert!(both.contains("<before>\n前\n</before>"));
+        assert!(both.contains("<after>\n後\n</after>"));
+    }
+
+    #[test]
+    fn build_edit_user_prompt_ordered_switches_tag_order() {
+        let normal = build_edit_user_prompt_ordered("SEL", "INST", None, None, false);
+        assert!(normal.find("<selected_text>").unwrap() < normal.find("<instruction>").unwrap());
+
+        let inst_first = build_edit_user_prompt_ordered("SEL", "INST", Some("CTX"), None, true);
+        assert!(inst_first.find("<surrounding_context").unwrap() < inst_first.find("<instruction>").unwrap());
+        assert!(inst_first.find("<instruction>").unwrap() < inst_first.find("<selected_text>").unwrap());
+    }
+
+    #[test]
+    fn build_edit_messages_handles_single_and_multi_turn_history() {
+        let req1 = sample_request();
+        let msgs1 = build_edit_messages(&req1);
+        assert_eq!(msgs1.len(), 2);
+        assert_eq!(msgs1[0].role, "system");
+        assert_eq!(msgs1[1].role, "user");
+        assert!(msgs1[1].content.contains("<selected_text>\n元のテキスト"));
+
+        let mut req2 = sample_request();
+        req2.history = vec![
+            EditTurn {
+                instruction: "1回目".to_string(),
+                result: "結果1".to_string(),
+            },
+            EditTurn {
+                instruction: "2回目".to_string(),
+                result: "結果2".to_string(),
+            },
+        ];
+        req2.instruction = "3回目".to_string();
+        let msgs2 = build_edit_messages(&req2);
+        assert_eq!(msgs2.len(), 6);
+        assert_eq!(msgs2[0].role, "system");
+        assert_eq!(msgs2[1].role, "user");
+        assert!(msgs2[1].content.contains("1回目"));
+        assert_eq!(msgs2[2].role, "assistant");
+        assert_eq!(msgs2[2].content, "結果1");
+        assert_eq!(msgs2[3].role, "user");
+        assert!(msgs2[3].content.contains("<follow_up_instruction>\n2回目"));
+        assert_eq!(msgs2[4].role, "assistant");
+        assert_eq!(msgs2[4].content, "結果2");
+        assert_eq!(msgs2[5].role, "user");
+        assert!(msgs2[5].content.contains("<follow_up_instruction>\n3回目"));
+    }
+
+    #[test]
+    fn clean_llm_replacement_strips_fences_only_when_original_had_none() {
+        assert_eq!(clean_llm_replacement("```markdown\nこんにちは\n```", "元の文"), "こんにちは");
+        assert_eq!(clean_llm_replacement("```\nline1\nline2\n```", "plain"), "line1\nline2");
         assert_eq!(
-            clean_llm_replacement("```text\nこんにちは！\n```", "こんにちは"),
-            "こんにちは！"
-        );
-        assert_eq!(
-            clean_llm_replacement("```rust\nfn main() {}\n```", "```rust\nfn a() {}\n```"),
+            clean_llm_replacement("```rust\nfn main() {}\n```", "```rust\nfn old() {}\n```"),
             "```rust\nfn main() {}\n```"
         );
+        assert_eq!(clean_llm_replacement("  plain text  ", "orig"), "plain text");
     }
 }

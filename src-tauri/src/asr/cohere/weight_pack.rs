@@ -1,24 +1,22 @@
-//! Direct safetensors -> packed/quantized Metal binary builder & zero-copy mmap cache.
+//! Direct safetensors -> packed/quantized Metal binary builder and zero-copy mmap cache.
 //!
-//! Converts official Hugging Face `CohereAsrV2` safetensors (Nano 450M or Full 2B) once on first
-//! load into a page-aligned binary cache (`koe-metal-v1.bin` + `koe-metal-v1.json`) stored inside
-//! the model directory, using GPU-accelerated quantization (~1s for 2B even in debug builds) and
-//! applying all exact folds:
-//! - Eval-mode BatchNorm1d folded into 1D depthwise conv weights & biases (F32).
-//! - Gate + Up projections concatenated for fused SwiGLU; Q + K + V concatenated.
-//! - Subsampler output linear columns reordered from [C, F] to [F, C] for zero-transpose flow.
-//! - Decoder cross-attention K & V pre-multiplied by `encoder_bridge` in F32 on GPU.
-//! - Encoder linear weights quantized to per-row symmetric INT8 (cuts VRAM in half).
-//! - Decoder linear weights & tied LM head quantized to asymmetric Q4 group-32 (4x smaller).
-//! - Sparse Slaney mel filterbank non-zero bin spans precomputed for ~45x faster mel projection.
+//! Converts official `CohereAsrV2` safetensors (Nano 450M or 2B) once on first load into a
+//! 16 KiB page-aligned binary cache (`koe-metal-v1.bin` + `koe-metal-v1.json`) with exact folds:
+//! - Eval-mode BatchNorm1d folded into 1D depthwise conv weights and biases (F32).
+//! - Gate + Up concatenated for fused SwiGLU; Q + K + V concatenated.
+//! - Subsampler output linear columns reordered `[C, F] -> [F, C]` for zero-transpose flow.
+//! - Decoder cross-attention K/V pre-multiplied by `encoder_bridge` in F32 on GPU.
+//! - Encoder linear weights quantized to per-row symmetric INT8; decoder weights & LM head to Q4 group-32.
+//! - Sparse Slaney mel filterbank non-zero bin spans precomputed.
 
-use crate::asr::metal_runtime::{MetalBuffer, MetalContext, MetalPipeline};
+use crate::metal::{MetalBuffer, MetalContext, MetalPipeline};
 use crate::models::OFFICIAL_COHERE_WEIGHTS_FILE;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use half::{bf16, f16};
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -26,11 +24,11 @@ use std::path::Path;
 use std::time::{Instant, UNIX_EPOCH};
 use tracing::info;
 
-const CACHE_FORMAT_VERSION: u32 = 1;
+pub(crate) const CACHE_FORMAT_VERSION: u32 = 1;
 const CACHE_BIN_FILE: &str = "koe-metal-v1.bin";
 const CACHE_IDX_FILE: &str = "koe-metal-v1.json";
-const TENSOR_ALIGN: usize = 256;
-const PAGE_ALIGN: usize = 16_384; // Apple Silicon 16 KiB VM page size
+pub(crate) const TENSOR_ALIGN: usize = 256;
+pub(crate) const PAGE_ALIGN: usize = 16_384; // Apple Silicon 16 KiB VM page size
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CohereV2Config {
@@ -156,7 +154,7 @@ pub fn load_or_build_packed_weights(
     Ok(PackedWeights { buffer, index })
 }
 
-fn try_load_valid_index(
+pub(crate) fn try_load_valid_index(
     idx_path: &Path,
     bin_path: &Path,
     source_size: u64,
@@ -171,7 +169,7 @@ fn try_load_valid_index(
         bail!("Cache version or source metadata mismatch");
     }
     let bin_len = fs::metadata(bin_path)?.len() as usize;
-    if bin_len != idx.total_bytes || bin_len == 0 || bin_len % PAGE_ALIGN != 0 {
+    if bin_len != idx.total_bytes || bin_len == 0 || !bin_len.is_multiple_of(PAGE_ALIGN) {
         bail!("Cache binary size invalid");
     }
     Ok(idx)
@@ -184,35 +182,40 @@ fn read_f32(st: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
     let bytes = view.data();
     match view.dtype() {
         Dtype::BF16 => Ok(bytes
-            .chunks_exact(2)
-            .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_bits(u16::from_le_bytes(c)).to_f32())
             .collect()),
         Dtype::F16 => Ok(bytes
-            .chunks_exact(2)
-            .map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16::from_bits(u16::from_le_bytes(c)).to_f32())
             .collect()),
         Dtype::F32 => Ok(bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect()),
         other => bail!("Unsupported dtype {other:?} for tensor '{name}'"),
     }
 }
 
-/// Read raw BF16 bytes (zero conversion if source is BF16; converts from F16/F32 if needed).
-fn read_bf16_bytes<'a>(st: &'a SafeTensors<'a>, name: &str) -> Result<std::borrow::Cow<'a, [u8]>> {
+fn read_bf16_bytes<'a>(st: &'a SafeTensors<'a>, name: &str) -> Result<Cow<'a, [u8]>> {
     let view = st
         .tensor(name)
         .with_context(|| format!("Missing tensor '{name}' in safetensors"))?;
     match view.dtype() {
-        Dtype::BF16 => Ok(std::borrow::Cow::Borrowed(view.data())),
+        Dtype::BF16 => Ok(Cow::Borrowed(view.data())),
         Dtype::F16 | Dtype::F32 => {
             let f = read_f32(st, name)?;
             let mut out = Vec::with_capacity(f.len() * 2);
             for v in f {
                 out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
             }
-            Ok(std::borrow::Cow::Owned(out))
+            Ok(Cow::Owned(out))
         }
         other => bail!("Unsupported dtype {other:?} for tensor '{name}'"),
     }
@@ -226,10 +229,11 @@ fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
     out
 }
 
-fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 2);
-    for &x in v {
-        out.extend_from_slice(&f16::from_f32(x).to_le_bytes());
+fn bf16_bytes_to_f16_bytes(bf16_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bf16_bytes.len());
+    for &c in bf16_bytes.as_chunks::<2>().0 {
+        let v = bf16::from_bits(u16::from_le_bytes(c)).to_f32();
+        out.extend_from_slice(&f16::from_f32(v).to_le_bytes());
     }
     out
 }
@@ -248,8 +252,7 @@ struct GpuPacker {
 
 impl GpuPacker {
     fn new(ctx: &mut MetalContext) -> Result<Self> {
-        // Largest single matrix: tied embedding [16384, 1024] BF16 = 32 MB,
-        // or 2B ff.gu [7680, 1280] BF16 = 19.6 MB.
+        // Sized for the largest single matrix (tied embedding [16384, 1024] BF16 = 32 MB).
         Ok(Self {
             pipe_bf16_i8: ctx.pipeline("pack_bf16_to_i8", &[], &[])?,
             pipe_f32_i8: ctx.pipeline("pack_f32_to_i8", &[], &[])?,
@@ -263,15 +266,17 @@ impl GpuPacker {
         })
     }
 
-    fn quantize_bf16_slices_to_i8(
-        &self,
-        ctx: &MetalContext,
-        slices: &[&[u8]],
-        rows: usize,
-        cols: usize,
-    ) -> Result<(&[u8], &[u8])> {
-        let total_src: usize = slices.iter().map(|s| s.len()).sum();
-        debug_assert_eq!(total_src, rows * cols * 2);
+    fn copy_slices_to_src_a(&self, slices: &[&[u8]], expected_bytes: usize) -> Result<()> {
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        ensure!(
+            total == expected_bytes,
+            "Weight slice byte size mismatch: got {total}, expected {expected_bytes}"
+        );
+        ensure!(
+            total <= self.src_a.len(),
+            "Weight slice ({total} bytes) exceeds GPU staging buffer ({} bytes)",
+            self.src_a.len()
+        );
         unsafe {
             let mut dst = self.src_a.contents_ptr().cast::<u8>();
             for s in slices {
@@ -279,11 +284,32 @@ impl GpuPacker {
                 dst = dst.add(s.len());
             }
         }
+        Ok(())
+    }
+
+    fn run_i8_pack(
+        &self,
+        ctx: &MetalContext,
+        pipe: &MetalPipeline,
+        src_buf: &MetalBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(&[u8], &[u8])> {
+        let q_bytes = rows
+            .checked_mul(cols)
+            .context("INT8 output byte size overflow")?;
+        let s_bytes = rows
+            .checked_mul(4)
+            .context("INT8 scale byte size overflow")?;
+        ensure!(
+            q_bytes <= self.dst_q.len() && s_bytes <= self.dst_s.len(),
+            "INT8 packed output ({q_bytes}/{s_bytes} bytes) exceeds GPU staging buffers"
+        );
         let cb = ctx.command_buffer()?;
         {
             let enc = cb.compute_encoder()?;
-            enc.set_pipeline(&self.pipe_bf16_i8);
-            enc.set_buffer(&self.src_a, 0, 0);
+            enc.set_pipeline(pipe);
+            enc.set_buffer(src_buf, 0, 0);
             enc.set_buffer(&self.dst_q, 0, 1);
             enc.set_buffer(&self.dst_s, 0, 2);
             let k_i32 = cols as i32;
@@ -295,10 +321,21 @@ impl GpuPacker {
         cb.wait_until_completed()?;
         unsafe {
             Ok((
-                self.dst_q.as_slice::<u8>(rows * cols),
-                self.dst_s.as_slice::<u8>(rows * 4),
+                self.dst_q.as_slice::<u8>(q_bytes),
+                self.dst_s.as_slice::<u8>(s_bytes),
             ))
         }
+    }
+
+    fn quantize_bf16_slices_to_i8(
+        &self,
+        ctx: &MetalContext,
+        slices: &[&[u8]],
+        rows: usize,
+        cols: usize,
+    ) -> Result<(&[u8], &[u8])> {
+        self.copy_slices_to_src_a(slices, rows * cols * 2)?;
+        self.run_i8_pack(ctx, &self.pipe_bf16_i8, &self.src_a, rows, cols)
     }
 
     fn quantize_f32_to_i8(
@@ -308,34 +345,26 @@ impl GpuPacker {
         rows: usize,
         cols: usize,
     ) -> Result<(&[u8], &[u8])> {
-        debug_assert_eq!(data.len(), rows * cols);
+        ensure!(
+            data.len() == rows * cols,
+            "F32 tensor length mismatch: got {}, expected {}",
+            data.len(),
+            rows * cols
+        );
+        let byte_len = std::mem::size_of_val(data);
+        ensure!(
+            byte_len <= self.mid_f32.len(),
+            "F32 tensor ({byte_len} bytes) exceeds GPU staging buffer ({} bytes)",
+            self.mid_f32.len()
+        );
         unsafe {
             std::ptr::copy_nonoverlapping(
                 data.as_ptr().cast::<u8>(),
                 self.mid_f32.contents_ptr().cast::<u8>(),
-                std::mem::size_of_val(data),
+                byte_len,
             );
         }
-        let cb = ctx.command_buffer()?;
-        {
-            let enc = cb.compute_encoder()?;
-            enc.set_pipeline(&self.pipe_f32_i8);
-            enc.set_buffer(&self.mid_f32, 0, 0);
-            enc.set_buffer(&self.dst_q, 0, 1);
-            enc.set_buffer(&self.dst_s, 0, 2);
-            let k_i32 = cols as i32;
-            enc.set_bytes(&k_i32, 3);
-            enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
-            enc.end_encoding();
-        }
-        cb.commit();
-        cb.wait_until_completed()?;
-        unsafe {
-            Ok((
-                self.dst_q.as_slice::<u8>(rows * cols),
-                self.dst_s.as_slice::<u8>(rows * 4),
-            ))
-        }
+        self.run_i8_pack(ctx, &self.pipe_f32_i8, &self.mid_f32, rows, cols)
     }
 
     fn quantize_bf16_slices_to_q4(
@@ -345,17 +374,15 @@ impl GpuPacker {
         rows: usize,
         cols: usize,
     ) -> Result<(&[u8], &[u8])> {
-        debug_assert_eq!(cols % 32, 0);
-        let total_src: usize = slices.iter().map(|s| s.len()).sum();
-        debug_assert_eq!(total_src, rows * cols * 2);
-        unsafe {
-            let mut dst = self.src_a.contents_ptr().cast::<u8>();
-            for s in slices {
-                std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
-                dst = dst.add(s.len());
-            }
-        }
+        ensure!(cols.is_multiple_of(32), "Q4 cols {cols} not divisible by 32");
+        self.copy_slices_to_src_a(slices, rows * cols * 2)?;
         let groups = cols / 32;
+        let q_bytes = rows * groups * 16;
+        let s_bytes = rows * groups * 4;
+        ensure!(
+            q_bytes <= self.dst_q.len() && s_bytes <= self.dst_s.len(),
+            "Q4 packed output ({q_bytes}/{s_bytes} bytes) exceeds GPU staging buffers"
+        );
         let cb = ctx.command_buffer()?;
         {
             let enc = cb.compute_encoder()?;
@@ -372,13 +399,13 @@ impl GpuPacker {
         cb.wait_until_completed()?;
         unsafe {
             Ok((
-                self.dst_q.as_slice::<u8>(rows * groups * 16),
-                self.dst_s.as_slice::<u8>(rows * groups * 4),
+                self.dst_q.as_slice::<u8>(q_bytes),
+                self.dst_s.as_slice::<u8>(s_bytes),
             ))
         }
     }
 
-    /// Compute [k_proj; v_proj] @ bridge in F32 on GPU, then quantize directly to INT8 on GPU!
+    /// Compute `[k_proj; v_proj] @ bridge` in F32 on GPU, then quantize directly to INT8.
     fn fold_cross_kv_to_i8(
         &self,
         ctx: &MetalContext,
@@ -389,10 +416,23 @@ impl GpuPacker {
         d: usize,
     ) -> Result<(&[u8], &[u8])> {
         let rows = 2 * dd;
+        self.copy_slices_to_src_a(&[k_bf16, v_bf16], rows * dd * 2)?;
+        ensure!(
+            bridge_bf16.len() <= self.src_b.len(),
+            "Bridge tensor ({} bytes) exceeds GPU staging buffer ({} bytes)",
+            bridge_bf16.len(),
+            self.src_b.len()
+        );
+        let mid_bytes = rows * d * 4;
+        let q_bytes = rows * d;
+        let s_bytes = rows * 4;
+        ensure!(
+            mid_bytes <= self.mid_f32.len()
+                && q_bytes <= self.dst_q.len()
+                && s_bytes <= self.dst_s.len(),
+            "Cross-KV fold output exceeds GPU staging buffers"
+        );
         unsafe {
-            let a_ptr = self.src_a.contents_ptr().cast::<u8>();
-            std::ptr::copy_nonoverlapping(k_bf16.as_ptr(), a_ptr, k_bf16.len());
-            std::ptr::copy_nonoverlapping(v_bf16.as_ptr(), a_ptr.add(k_bf16.len()), v_bf16.len());
             std::ptr::copy_nonoverlapping(
                 bridge_bf16.as_ptr(),
                 self.src_b.contents_ptr().cast::<u8>(),
@@ -430,7 +470,7 @@ impl GpuPacker {
     }
 }
 
-struct BinWriter {
+pub(crate) struct BinWriter {
     writer: BufWriter<File>,
     offsets: HashMap<String, usize>,
     cursor: usize,
@@ -438,7 +478,7 @@ struct BinWriter {
 }
 
 impl BinWriter {
-    fn create(path: &Path) -> Result<Self> {
+    pub(crate) fn create(path: &Path) -> Result<Self> {
         Ok(Self {
             writer: BufWriter::with_capacity(4 * 1024 * 1024, File::create(path)?),
             offsets: HashMap::new(),
@@ -447,7 +487,7 @@ impl BinWriter {
         })
     }
 
-    fn write(&mut self, name: impl Into<String>, data: &[u8]) -> Result<()> {
+    pub(crate) fn write(&mut self, name: impl Into<String>, data: &[u8]) -> Result<()> {
         let pad = (TENSOR_ALIGN - (self.cursor % TENSOR_ALIGN)) % TENSOR_ALIGN;
         if pad > 0 {
             self.writer.write_all(&self.zeros_pad[..pad])?;
@@ -459,7 +499,7 @@ impl BinWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(usize, HashMap<String, usize>)> {
+    pub(crate) fn finish(mut self) -> Result<(usize, HashMap<String, usize>)> {
         let final_pad = (PAGE_ALIGN - (self.cursor % PAGE_ALIGN)) % PAGE_ALIGN;
         if final_pad > 0 {
             self.writer.write_all(&self.zeros_pad[..final_pad])?;
@@ -522,7 +562,7 @@ fn build_packed_cache_gpu(
     out.write("mel.fb", &f32_slice_to_bytes(&fb))?;
     out.write("mel.span", &spans)?;
 
-    // 2. Subsampler
+    // 2. Subsampler & global norms
     for (dst, src) in [
         ("sub.conv0.w", "encoder.pre_encode.conv.0.weight"),
         ("sub.conv0.b", "encoder.pre_encode.conv.0.bias"),
@@ -567,15 +607,15 @@ fn build_packed_cache_gpu(
     out.write("sub.out.q", q)?;
     out.write("sub.out.s", sc)?;
 
-    // 3. Decoder token embedding (FP16 lookup + Q4 tied head)
-    let embed_f32 = read_f32(&st, "transf_decoder._decoder.embedding.token_embedding.weight")?;
-    out.write("dec.embed_f16", &f32_to_f16_bytes(&embed_f32))?;
-    let embed_bf16 = read_bf16_bytes(&st, "transf_decoder._decoder.embedding.token_embedding.weight")?;
+    // 3. Decoder token embedding (single read -> FP16 lookup + Q4 tied head)
+    let embed_bf16 =
+        read_bf16_bytes(&st, "transf_decoder._decoder.embedding.token_embedding.weight")?;
+    out.write("dec.embed_f16", &bf16_bytes_to_f16_bytes(&embed_bf16))?;
     let (hq, hsm) = packer.quantize_bf16_slices_to_q4(ctx, &[&embed_bf16], dec.vocab_size, dd)?;
     out.write("dec.head.q", hq)?;
     out.write("dec.head.sm", hsm)?;
 
-    // 4. Encoder layers (GPU INT8 quantization)
+    // 4. Encoder layers (INT8)
     for i in 0..enc.num_hidden_layers {
         let p = format!("encoder.layers.{i}.");
         let o = format!("enc.{i}.");
@@ -646,7 +686,6 @@ fn build_packed_cache_gpu(
             &f32_slice_to_bytes(&read_f32(&st, &format!("{p}conv.pointwise_conv1.bias"))?),
         )?;
 
-        // Fold eval-mode BatchNorm1d directly into depthwise_conv weight & bias
         let dw_w = read_f32(&st, &format!("{p}conv.depthwise_conv.weight"))?;
         let dw_b = read_f32(&st, &format!("{p}conv.depthwise_conv.bias"))?;
         let bn_w = read_f32(&st, &format!("{p}conv.batch_norm.weight"))?;
@@ -675,7 +714,7 @@ fn build_packed_cache_gpu(
         )?;
     }
 
-    // 5. Decoder layers (GPU Q4 quantization + GPU encoder_bridge matmul fold!)
+    // 5. Decoder layers (Q4 + GPU encoder_bridge matmul fold)
     let bridge_bf16 = read_bf16_bytes(&st, "transf_decoder._decoder.encoder_bridge.weight")?;
     for i in 0..dec.num_hidden_layers {
         let p = format!("transf_decoder._decoder.layers.{i}.");
@@ -750,4 +789,74 @@ fn build_packed_cache_gpu(
     fs::rename(&idx_tmp, idx_path)?;
 
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "koe_weight_pack_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bin_writer_enforces_tensor_and_page_alignment() {
+        let dir = temp_dir("align");
+        let bin_path = dir.join("test.bin");
+        let mut writer = BinWriter::create(&bin_path).unwrap();
+        writer.write("first", &[1u8; 13]).unwrap();
+        writer.write("second", &[2u8; 300]).unwrap();
+        writer.write("third", &[3u8; 7]).unwrap();
+        let (total, offsets) = writer.finish().unwrap();
+
+        assert_eq!(offsets["first"], 0);
+        assert_eq!(offsets["second"], TENSOR_ALIGN);
+        assert_eq!(offsets["third"], TENSOR_ALIGN * 3);
+        assert!(total.is_multiple_of(PAGE_ALIGN));
+        assert_eq!(fs::metadata(&bin_path).unwrap().len() as usize, total);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_load_valid_index_validates_version_metadata_and_page_alignment() {
+        let dir = temp_dir("index");
+        let bin_path = dir.join("cache.bin");
+        let idx_path = dir.join("cache.json");
+
+        fs::write(&bin_path, vec![0u8; PAGE_ALIGN]).unwrap();
+        let valid = PackedIndex {
+            version: CACHE_FORMAT_VERSION,
+            source_size: 1234,
+            source_mtime_secs: 5678,
+            total_bytes: PAGE_ALIGN,
+            offsets: HashMap::from([("a".to_string(), 0)]),
+        };
+        fs::write(&idx_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+
+        assert!(try_load_valid_index(&idx_path, &bin_path, 1234, 5678).is_ok());
+        assert!(try_load_valid_index(&idx_path, &bin_path, 9999, 5678).is_err());
+        assert!(try_load_valid_index(&idx_path, &bin_path, 1234, 9999).is_err());
+
+        // Version mismatch
+        let mut bad_ver = valid.clone();
+        bad_ver.version = CACHE_FORMAT_VERSION + 1;
+        fs::write(&idx_path, serde_json::to_vec(&bad_ver).unwrap()).unwrap();
+        assert!(try_load_valid_index(&idx_path, &bin_path, 1234, 5678).is_err());
+
+        // Misaligned binary size
+        fs::write(&bin_path, vec![0u8; 1024]).unwrap();
+        let mut bad_len = valid;
+        bad_len.total_bytes = 1024;
+        fs::write(&idx_path, serde_json::to_vec(&bad_len).unwrap()).unwrap();
+        assert!(try_load_valid_index(&idx_path, &bin_path, 1234, 5678).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

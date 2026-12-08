@@ -6,8 +6,6 @@ use serde::Deserialize;
 use std::time::Duration;
 
 /// Generic OpenAI-compatible `/v1/audio/transcriptions` ASR provider.
-/// Works seamlessly with `second-state/cohere_transcribe_rs`, `whisper.cpp` server,
-/// `mlx-audio` server, OpenAI Whisper/GPT-4o-transcribe, Groq Whisper, etc.
 pub struct OpenAiCompatAsrProvider {
     client: reqwest::Client,
     endpoint: String,
@@ -27,6 +25,16 @@ impl OpenAiCompatAsrProvider {
             model: cfg.model.clone(),
             api_key: cfg.api_key.clone(),
         }
+    }
+}
+
+fn join_v1_endpoint(base: &str, path: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let path = path.trim_start_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/{path}")
+    } else {
+        format!("{base}/v1/{path}")
     }
 }
 
@@ -51,30 +59,21 @@ impl AsrProvider for OpenAiCompatAsrProvider {
     }
 
     async fn health_check(&self) -> ProviderHealth {
-        let url = format!("{}/v1/models", self.endpoint);
+        let url = join_v1_endpoint(&self.endpoint, "models");
         let mut req = self.client.get(&url).timeout(Duration::from_secs(3));
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => ProviderHealth {
-                ready: true,
-                provider: self.display_name().to_string(),
-                model: self.model.clone(),
-                detail: "Connected".to_string(),
-            },
-            Ok(resp) => ProviderHealth {
-                ready: true,
-                provider: self.display_name().to_string(),
-                model: self.model.clone(),
-                detail: format!("Reachable (HTTP {})", resp.status()),
-            },
-            Err(err) => ProviderHealth {
-                ready: false,
-                provider: self.display_name().to_string(),
-                model: self.model.clone(),
-                detail: format!("Unreachable: {err}"),
-            },
+        let (ready, detail) = match req.send().await {
+            Ok(resp) if resp.status().is_success() => (true, "Connected".to_string()),
+            Ok(resp) => (true, format!("Reachable (HTTP {})", resp.status())),
+            Err(err) => (false, format!("Unreachable: {err}")),
+        };
+        ProviderHealth {
+            ready,
+            provider: self.display_name().to_string(),
+            model: self.model.clone(),
+            detail,
         }
     }
 
@@ -83,13 +82,7 @@ impl AsrProvider for OpenAiCompatAsrProvider {
         wav_bytes: Vec<u8>,
         opts: &TranscribeOptions,
     ) -> anyhow::Result<TranscriptionResult> {
-        let url = if self.endpoint.ends_with("/v1/audio/transcriptions") {
-            self.endpoint.clone()
-        } else if self.endpoint.ends_with("/v1") {
-            format!("{}/audio/transcriptions", self.endpoint)
-        } else {
-            format!("{}/v1/audio/transcriptions", self.endpoint)
-        };
+        let url = join_v1_endpoint(&self.endpoint, "audio/transcriptions");
 
         let file_part = Part::bytes(wav_bytes)
             .file_name("chunk.wav")
@@ -99,10 +92,10 @@ impl AsrProvider for OpenAiCompatAsrProvider {
             .part("file", file_part)
             .text("model", self.model.clone());
 
-        if let Some(lang) = &opts.language {
-            if !lang.trim().is_empty() {
-                form = form.text("language", lang.clone());
-            }
+        if let Some(lang) = &opts.language
+            && !lang.trim().is_empty()
+        {
+            form = form.text("language", lang.clone());
         }
 
         let mut req = self.client.post(&url).multipart(form);
@@ -123,5 +116,22 @@ impl AsrProvider for OpenAiCompatAsrProvider {
             detected_language: parsed.language,
             tokens: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_v1_endpoint_handles_trailing_slash_and_existing_v1() {
+        assert_eq!(
+            join_v1_endpoint("https://api.openai.com", "audio/transcriptions"),
+            "https://api.openai.com/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            join_v1_endpoint("http://localhost:8000/v1/", "/models"),
+            "http://localhost:8000/v1/models"
+        );
     }
 }

@@ -1,16 +1,11 @@
-// Koe ASR Metal 4.0 Compute Kernels for Cohere Transcribe 2 (Nano 450M & Full 2B).
+// Metal 4.0 compute kernels for Cohere Transcribe 2 (Nano 450M & 2B).
 //
-// Architecture highlights:
-// - GPU 512-point Radix-2 Cooley-Tukey FFT + sparse Slaney mel filterbank + standardization.
-// - Per-row symmetric INT8 encoder linear weights multiplied via Metal 4 mpp::tensor_ops::matmul2d
-//   (FP16 activations x INT8 weights -> FP32 accumulators) with fused register-level epilogues
-//   (SwiGLU, GLU, SiLU, residual add, float store).
-// - Generalized FlashAttention-2 bidirectional encoder attention (HD=96 for Nano, HD=160 for 2B)
-//   using simdgroup_half8x8 and fast::exp2 online softmax.
+// - GPU 512-point Radix-2 FFT + sparse Slaney mel filterbank + standardization.
+// - Per-row symmetric INT8 encoder GEMMs via Metal 4 mpp::tensor_ops::matmul2d with fused epilogues.
+// - Bidirectional encoder FlashAttention-2 (HD=96 Nano, HD=160 2B, BK=32) with fast::exp2 softmax.
 // - Register-tiled 1D depthwise convolution (K=9, folded BatchNorm + SiLU).
-// - Asymmetric Q4 group-32 quantized decoder with fused RMSNorm, fused SwiGLU, fused LM-head
-//   partial argmax reduction, GPU-side token selection + embedding reload, and shared-memory
-//   cancellation / early-stop flag so the CPU never stalls per token.
+// - Asymmetric Q4 group-32 decoder GEMV/block-verify, Flash-Decoding attention with cross-attention
+//   peak frame alignment tracking, and GPU-side token selection / cancellation flag.
 
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -19,13 +14,11 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-constant int EPI [[function_constant(0)]];
+constant int  EPI      [[function_constant(0)]];
 constant bool HAS_BIAS [[function_constant(1)]];
-constant bool GATED [[function_constant(2)]];
-constant bool FUSED_NORM [[function_constant(3)]];
+constant bool GATED    [[function_constant(2)]];
 
 constant bool GATED_ = is_function_constant_defined(GATED) ? GATED : false;
-constant bool FUSED_NORM_ = is_function_constant_defined(FUSED_NORM) ? FUSED_NORM : false;
 
 constant int EPI_STORE    = 0;
 constant int EPI_SWIGLU   = 1;
@@ -33,16 +26,13 @@ constant int EPI_GLU      = 2;
 constant int EPI_SILU     = 3;
 constant int EPI_RESIDUAL = 4;
 constant int EPI_FLOAT    = 5;
-constant int EPI_ARGMAX   = 6;
-
-constant int MAX_PROMPT_ROWS = 8;
 
 inline float silu_f(float x) { return x / (1.0f + fast::exp(-x)); }
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + fast::exp(-x)); }
 
 struct DecState {
-    int pos;        // index of last fed token
-    int done;       // non-zero on EOS, maxLen, or cooperative CPU cancel
+    int pos;
+    int done;
     int promptLen;
     int maxLen;
     int eos;
@@ -87,9 +77,9 @@ inline float load_windowed_sample(device const float *audio,
 // 1 threadgroup (256 threads) per STFT frame.
 kernel void fft_mel_frames(device const float *audio [[buffer(0)]],
                            device const float *window [[buffer(1)]],
-                           device const float *mel_fb [[buffer(2)]],   // [128][257]
+                           device const float *mel_fb [[buffer(2)]],     // [128][257]
                            device const ushort2 *mel_span [[buffer(3)]], // [128] (start, end)
-                           device float *mel_out [[buffer(4)]],        // [n_frames][128]
+                           device float *mel_out [[buffer(4)]],          // [n_frames][128]
                            constant MelParams &p [[buffer(5)]],
                            uint f [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]])
@@ -110,7 +100,6 @@ kernel void fft_mel_frames(device const float *audio [[buffer(0)]],
     im[br1] = 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 9 radix-2 Cooley-Tukey butterfly stages (2^9 = 512)
     for (uint s = 0; s < 9; ++s) {
         const uint half_len = 1u << s;
         const uint group = tid >> s;
@@ -134,7 +123,6 @@ kernel void fft_mel_frames(device const float *audio [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Power spectrum bins 0..256 (stored back into re[0..256])
     const float p0 = fma(re[tid], re[tid], im[tid] * im[tid]);
     const float p256 = (tid == 0) ? fma(re[256], re[256], im[256] * im[256]) : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -142,7 +130,6 @@ kernel void fft_mel_frames(device const float *audio [[buffer(0)]],
     if (tid == 0) re[256] = p256;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Sparse Slaney mel projection + log
     if (tid < 128u) {
         const ushort2 sp = mel_span[tid];
         device const float *row = mel_fb + tid * 257u;
@@ -203,13 +190,11 @@ kernel void mel_norm_stats(device const float *mel [[buffer(0)]],
 // =================================================================================================
 
 // Fused normalized mel + conv0 (1 -> 256, 3x3 s=2 p=1) + SiLU.
-// 1 threadgroup (256 threads, one per output channel) per spatial (f, t) position:
-// threads 0..8 load & normalize the 3x3 mel patch ONCE into threadgroup memory (256x less global mel traffic!).
 kernel void sub_conv0(device const float *mel [[buffer(0)]],
-                      device const float *w [[buffer(1)]],     // [256][9]
-                      device const float *b [[buffer(2)]],     // [256]
-                      device half *y [[buffer(3)]],            // [T1][64][256]
-                      constant int2 &dims [[buffer(4)]],       // (valid_frames, T1)
+                      device const float *w [[buffer(1)]],   // [256][9]
+                      device const float *b [[buffer(2)]],   // [256]
+                      device half *y [[buffer(3)]],          // [T1][64][256]
+                      constant int2 &dims [[buffer(4)]],     // (valid_frames, T1)
                       device const float2 *stats [[buffer(5)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]])
@@ -243,8 +228,7 @@ kernel void sub_conv0(device const float *mel [[buffer(0)]],
     y[(t * 64 + f) * 256 + c] = half(silu_f(acc));
 }
 
-// Depthwise 3x3 stride-2 conv, no activation (pointwise conv after it applies SiLU).
-// dims = (Ti, To, Fi).
+// Depthwise 3x3 stride-2 conv (following pointwise conv applies SiLU). dims = (Ti, To, Fi).
 kernel void sub_dw(device const half *x [[buffer(0)]],
                    device const float *w [[buffer(1)]],
                    device const float *b [[buffer(2)]],
@@ -316,7 +300,6 @@ kernel void rmsnorm_vec4(device const float *x [[buffer(0)]],
 
 // =================================================================================================
 // 4. Metal 4 INT8-Weight Sequence GEMM with Fused Register Epilogues
-//    Y[M, N] = X_f16[M, K] * (W_i8[N, K] * scale[N])^T + epilogue
 // =================================================================================================
 
 struct GemmParams {
@@ -402,14 +385,10 @@ kernel void gemm_i8(device const half *X [[buffer(0)]],
 template [[host_name("gemm_i8_16x32_2")]]  kernel void gemm_i8<16, 32, 2>(device const half *, device const int8_t *, device const float *, device const float *, device void *, constant GemmParams &, uint2);
 template [[host_name("gemm_i8_16x64_4")]]  kernel void gemm_i8<16, 64, 4>(device const half *, device const int8_t *, device const float *, device const float *, device void *, constant GemmParams &, uint2);
 template [[host_name("gemm_i8_32x32_2")]]  kernel void gemm_i8<32, 32, 2>(device const half *, device const int8_t *, device const float *, device const float *, device void *, constant GemmParams &, uint2);
-template [[host_name("gemm_i8_32x64_4")]]  kernel void gemm_i8<32, 64, 4>(device const half *, device const int8_t *, device const float *, device const float *, device void *, constant GemmParams &, uint2);
-template [[host_name("gemm_i8_64x32_4")]]  kernel void gemm_i8<64, 32, 4>(device const half *, device const int8_t *, device const float *, device const float *, device void *, constant GemmParams &, uint2);
-template [[host_name("gemm_i8_64x64_4")]]  kernel void gemm_i8<64, 64, 4>(device const half *, device const int8_t *, device const float *, device const float *, device void *, constant GemmParams &, uint2);
 template [[host_name("gemm_i8_32x128_4")]] kernel void gemm_i8<32, 128, 4>(device const half *, device const int8_t *, device const float *, device const float *, device void *, constant GemmParams &, uint2);
-template [[host_name("gemm_i8_64x64_8")]]  kernel void gemm_i8<64, 64, 8>(device const half *, device const int8_t *, device const float *, device const float *, device void *, constant GemmParams &, uint2);
 
 // =================================================================================================
-// 5. Encoder QK RMSNorm + RoPE (Templated for HD=96 Nano, HD=160 2B, HD=128 Cross-KV)
+// 5. Encoder QK RMSNorm + RoPE (HD=96 Nano, HD=160 2B, HD=128 Cross-KV)
 // =================================================================================================
 
 struct QkNormRopeParams {
@@ -482,7 +461,7 @@ template [[host_name("qk_norm_rope_128")]] kernel void qk_norm_rope<128>(device 
 template [[host_name("qk_norm_rope_160")]] kernel void qk_norm_rope<160>(device half *, device const float *, device const float *, device const float *, device const float *, constant QkNormRopeParams &, uint2, uint);
 
 // =================================================================================================
-// 6. Bidirectional Encoder FlashAttention-2 (Templated for Nano HD=96/BK=32 & 2B HD=160/BK=16)
+// 6. Bidirectional Encoder FlashAttention-2 (Nano HD=96 & 2B HD=160, BK=32)
 // =================================================================================================
 
 template <int HD, int D, int BK>
@@ -497,7 +476,7 @@ kernel void flash_attn_enc(device const half *qkv [[buffer(0)]], // [T(+32 pad),
     constexpr int ST = 3 * D;
     constexpr int DT = HD / 8;
     constexpr int KT = BK / 8;
-    constexpr int COLS_PER_LANE = BK / 4; // 8 for BK=32, 4 for BK=16
+    constexpr int COLS_PER_LANE = BK / 4;
 
     const int h = int(tg.y);
     const int q0 = int(tg.x) * 32 + int(sg) * 8;
@@ -520,7 +499,6 @@ kernel void flash_attn_enc(device const half *qkv [[buffer(0)]], // [T(+32 pad),
         O[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
-    // Pre-multiply scale by log2(e) so softmax uses hardware-fast exp2()
     const float scale_log2e = rsqrt(float(HD)) * M_LOG2E_F;
     const int r = int(lane) / 4;
     const int c0 = (int(lane) % 4) * COLS_PER_LANE;
@@ -544,7 +522,6 @@ kernel void flash_attn_enc(device const half *qkv [[buffer(0)]], // [T(+32 pad),
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // S (8 x BK) = Q (8 x HD) * K^T (HD x BK)
         _Pragma("unroll")
         for (int jt = 0; jt < KT; ++jt) {
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -558,7 +535,6 @@ kernel void flash_attn_enc(device const half *qkv [[buffer(0)]], // [T(+32 pad),
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Online exp2 softmax across the 4 lanes owning row r
         float sv[COLS_PER_LANE];
         float mx = -1e30f;
         _Pragma("unroll")
@@ -591,7 +567,6 @@ kernel void flash_attn_enc(device const half *qkv [[buffer(0)]], // [T(+32 pad),
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        // O = diag(corr) * O + P (8 x BK) * V (BK x HD)
         simdgroup_float8x8 dm;
         simdgroup_load(dm, diag[sg], 8);
         simdgroup_half8x8 P[KT];
@@ -611,7 +586,6 @@ kernel void flash_attn_enc(device const half *qkv [[buffer(0)]], // [T(+32 pad),
         }
     }
 
-    // Final normalization O / l and writeback (reusing kv threadgroup storage)
     if ((lane & 3u) == 0u) {
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         _Pragma("unroll")
@@ -621,41 +595,18 @@ kernel void flash_attn_enc(device const half *qkv [[buffer(0)]], // [T(+32 pad),
     simdgroup_float8x8 dm;
     simdgroup_load(dm, diag[sg], 8);
 
-    if (BK >= 32) {
-        threadgroup float *o = (threadgroup float *)kv + sg * 8 * HD;
-        _Pragma("unroll")
-        for (int d = 0; d < DT; ++d) {
-            simdgroup_multiply(O[d], dm, O[d]);
-            simdgroup_store(O[d], o + d * 8, HD);
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (int i = int(lane); i < 8 * HD; i += 32) {
-            const int row = i / HD;
-            const int col = i % HD;
-            const int t = q0 + row;
-            if (t < T) out[size_t(t) * D + h * HD + col] = half(o[i]);
-        }
-    } else {
-        // BK == 16: kv holds 2 simdgroups of float[8*HD] at a time -> 2 half-passes
-        for (uint pass = 0; pass < 2; ++pass) {
-            const uint base_sg = pass * 2;
-            if (sg >= base_sg && sg < base_sg + 2) {
-                threadgroup float *o = (threadgroup float *)kv + (sg - base_sg) * 8 * HD;
-                _Pragma("unroll")
-                for (int d = 0; d < DT; ++d) {
-                    simdgroup_multiply(O[d], dm, O[d]);
-                    simdgroup_store(O[d], o + d * 8, HD);
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                for (int i = int(lane); i < 8 * HD; i += 32) {
-                    const int row = i / HD;
-                    const int col = i % HD;
-                    const int t = q0 + row;
-                    if (t < T) out[size_t(t) * D + h * HD + col] = half(o[i]);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+    threadgroup float *o = (threadgroup float *)kv + sg * 8 * HD;
+    _Pragma("unroll")
+    for (int d = 0; d < DT; ++d) {
+        simdgroup_multiply(O[d], dm, O[d]);
+        simdgroup_store(O[d], o + d * 8, HD);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(lane); i < 8 * HD; i += 32) {
+        const int row = i / HD;
+        const int col = i % HD;
+        const int t = q0 + row;
+        if (t < T) out[size_t(t) * D + h * HD + col] = half(o[i]);
     }
 }
 
@@ -666,7 +617,6 @@ template [[host_name("flash_attn_enc_160")]] kernel void flash_attn_enc<160, 128
 // 7. Register-Tiled 1D Depthwise Convolution (K=9, pad=4, folded BatchNorm + SiLU)
 // =================================================================================================
 
-// Each thread handles 1 channel x 4 consecutive time frames using a 12-sample register window.
 kernel void dwconv_silu_tiled(device const half *g [[buffer(0)]], // [T, D]
                               device const float *w [[buffer(1)]], // [D, 9]
                               device const float *b [[buffer(2)]], // [D]
@@ -705,7 +655,7 @@ kernel void dwconv_silu_tiled(device const half *g [[buffer(0)]], // [T, D]
 }
 
 // =================================================================================================
-// 8. Decoder Q4 Group-32 Matrix-Vector Product (Fused RMSNorm, SwiGLU, Residual, Partial Argmax)
+// 8. Decoder Q4 Group-32 GEMV, Multi-Row Block Verify, and LM Head Partial Argmax
 // =================================================================================================
 
 struct GemvParams {
@@ -715,14 +665,47 @@ struct GemvParams {
     float eps;
 };
 
-template <int GV_ROWS, int NV>
-kernel void gemv_q4(device const uint4 *W [[buffer(0)]],   // [N * (K/32)] or [2N * (K/32)]
-                    device const void *xin [[buffer(1)]],  // float[M, K] if FUSED_NORM else half[M, K]
-                    device const half2 *sm [[buffer(2)]],  // (scale, offset) per group of 32
+struct Q4Group {
+    half4 w[8];
+    float2 m;
+};
+
+inline Q4Group load_q4_group(device const uint4 *W, device const half2 *sm, size_t idx) {
+    const uint4 q = W[idx];
+    const uchar4 b0 = as_type<uchar4>(q.x);
+    const uchar4 b1 = as_type<uchar4>(q.y);
+    const uchar4 b2 = as_type<uchar4>(q.z);
+    const uchar4 b3 = as_type<uchar4>(q.w);
+    Q4Group g;
+    g.w[0] = half4(b0 & 15); g.w[1] = half4(b1 & 15); g.w[2] = half4(b2 & 15); g.w[3] = half4(b3 & 15);
+    g.w[4] = half4(b0 >> 4); g.w[5] = half4(b1 >> 4); g.w[6] = half4(b2 >> 4); g.w[7] = half4(b3 >> 4);
+    g.m = float2(sm[idx]);
+    return g;
+}
+
+inline float q4_group_dot(Q4Group g, thread const half4 *xv, float xsum) {
+    const half d_lo = dot(g.w[0], xv[0]) + dot(g.w[1], xv[1]) + dot(g.w[2], xv[2]) + dot(g.w[3], xv[3]);
+    const half d_hi = dot(g.w[4], xv[4]) + dot(g.w[5], xv[5]) + dot(g.w[6], xv[6]) + dot(g.w[7], xv[7]);
+    return fma(g.m.x, float(d_lo) + float(d_hi), g.m.y * xsum);
+}
+
+inline void write_q4_epilogue(device void *out, int o, float a, float b, float res_scale) {
+    if (EPI == EPI_SWIGLU) {
+        ((device half *)out)[o] = half(silu_f(a) * b);
+    } else if (EPI == EPI_RESIDUAL) {
+        ((device float *)out)[o] = fma(res_scale, a, ((device float *)out)[o]);
+    } else {
+        ((device half *)out)[o] = half(a);
+    }
+}
+
+template <int GV_ROWS>
+kernel void gemv_q4(device const uint4 *W [[buffer(0)]],
+                    device const half *xin [[buffer(1)]],
+                    device const half2 *sm [[buffer(2)]],
                     device void *out [[buffer(3)]],
                     constant GemvParams &p [[buffer(4)]],
                     device const DecState *st [[buffer(5)]],
-                    device const float *normW [[buffer(6)]],
                     uint tg [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]],
@@ -734,170 +717,41 @@ kernel void gemv_q4(device const uint4 *W [[buffer(0)]],   // [N * (K/32)] or [2
     if (row0 >= p.N) return;
 
     const int G = p.K >> 5;
-    const int M = (NV == 1) ? 1 : p.M;
-
-    float acc[GV_ROWS][NV];
-    float acc2[GV_ROWS][NV];
-    float ss[NV];
+    float acc[GV_ROWS];
+    float acc2[GV_ROWS];
     _Pragma("unroll")
-    for (int v = 0; v < NV; ++v) {
-        ss[v] = 0.0f;
-        _Pragma("unroll")
-        for (int r = 0; r < GV_ROWS; ++r) {
-            acc[r][v] = 0.0f;
-            acc2[r][v] = 0.0f;
-        }
+    for (int r = 0; r < GV_ROWS; ++r) {
+        acc[r] = 0.0f;
+        acc2[r] = 0.0f;
     }
 
     for (int g = int(lane); g < G; g += 32) {
-        for (int v = 0; v < NV; ++v) {
-            if (v >= M) break;
-            if (FUSED_NORM_) {
-                float4 xv[8];
-                device const float4 *xf = (device const float4 *)((device const float *)xin + v * p.K + g * 32);
-                device const float4 *nw = (device const float4 *)(normW + g * 32);
-                _Pragma("unroll")
-                for (int i = 0; i < 8; ++i) {
-                    xv[i] = xf[i];
-                    ss[v] += dot(xv[i], xv[i]);
-                    xv[i] *= nw[i];
-                }
-                float4 xs4 = xv[0] + xv[1] + xv[2] + xv[3] + xv[4] + xv[5] + xv[6] + xv[7];
-                const float xsum = xs4.x + xs4.y + xs4.z + xs4.w;
-                _Pragma("unroll")
-                for (int r = 0; r < GV_ROWS; ++r) {
-                    const int row_a = row0 + r;
-                    if (row_a >= p.N) break;
-                    {
-                        const uint4 w = W[size_t(row_a) * G + g];
-                        const float2 m = float2(sm[size_t(row_a) * G + g]);
-                        const uchar4 b0 = as_type<uchar4>(w.x);
-                        const uchar4 b1 = as_type<uchar4>(w.y);
-                        const uchar4 b2 = as_type<uchar4>(w.z);
-                        const uchar4 b3 = as_type<uchar4>(w.w);
-                        const float d = dot(float4(b0 & 15), xv[0]) + dot(float4(b1 & 15), xv[1])
-                                      + dot(float4(b2 & 15), xv[2]) + dot(float4(b3 & 15), xv[3])
-                                      + dot(float4(b0 >> 4), xv[4]) + dot(float4(b1 >> 4), xv[5])
-                                      + dot(float4(b2 >> 4), xv[6]) + dot(float4(b3 >> 4), xv[7]);
-                        acc[r][v] += fma(m.x, d, m.y * xsum);
-                    }
-                    if (paired) {
-                        const int row_b = row_a + p.N;
-                        const uint4 w = W[size_t(row_b) * G + g];
-                        const float2 m = float2(sm[size_t(row_b) * G + g]);
-                        const uchar4 b0 = as_type<uchar4>(w.x);
-                        const uchar4 b1 = as_type<uchar4>(w.y);
-                        const uchar4 b2 = as_type<uchar4>(w.z);
-                        const uchar4 b3 = as_type<uchar4>(w.w);
-                        const float d = dot(float4(b0 & 15), xv[0]) + dot(float4(b1 & 15), xv[1])
-                                      + dot(float4(b2 & 15), xv[2]) + dot(float4(b3 & 15), xv[3])
-                                      + dot(float4(b0 >> 4), xv[4]) + dot(float4(b1 >> 4), xv[5])
-                                      + dot(float4(b2 >> 4), xv[6]) + dot(float4(b3 >> 4), xv[7]);
-                        acc2[r][v] += fma(m.x, d, m.y * xsum);
-                    }
-                }
-            } else {
-                device const half4 *xh_ptr = (device const half4 *)((device const half *)xin + v * p.K + g * 32);
-                half4 xv[8];
-                _Pragma("unroll")
-                for (int i = 0; i < 8; ++i) xv[i] = xh_ptr[i];
-                const half4 xs4 = xv[0] + xv[1] + xv[2] + xv[3] + xv[4] + xv[5] + xv[6] + xv[7];
-                const float xsum = float(xs4.x + xs4.y) + float(xs4.z + xs4.w);
+        device const half4 *xh_ptr = (device const half4 *)(xin + g * 32);
+        half4 xv[8];
+        _Pragma("unroll")
+        for (int i = 0; i < 8; ++i) xv[i] = xh_ptr[i];
+        const half4 xs4 = xv[0] + xv[1] + xv[2] + xv[3] + xv[4] + xv[5] + xv[6] + xv[7];
+        const float xsum = float(xs4.x + xs4.y) + float(xs4.z + xs4.w);
 
-                _Pragma("unroll")
-                for (int r = 0; r < GV_ROWS; ++r) {
-                    const int row_a = row0 + r;
-                    if (row_a >= p.N) break;
-                    {
-                        const uint4 w = W[size_t(row_a) * G + g];
-                        const float2 m = float2(sm[size_t(row_a) * G + g]);
-                        const uchar4 b0 = as_type<uchar4>(w.x);
-                        const uchar4 b1 = as_type<uchar4>(w.y);
-                        const uchar4 b2 = as_type<uchar4>(w.z);
-                        const uchar4 b3 = as_type<uchar4>(w.w);
-                        const half d_lo = dot(half4(b0 & 15), xv[0]) + dot(half4(b1 & 15), xv[1])
-                                        + dot(half4(b2 & 15), xv[2]) + dot(half4(b3 & 15), xv[3]);
-                        const half d_hi = dot(half4(b0 >> 4), xv[4]) + dot(half4(b1 >> 4), xv[5])
-                                        + dot(half4(b2 >> 4), xv[6]) + dot(half4(b3 >> 4), xv[7]);
-                        acc[r][v] += fma(m.x, float(d_lo) + float(d_hi), m.y * xsum);
-                    }
-                    if (paired) {
-                        const int row_b = row_a + p.N;
-                        const uint4 w = W[size_t(row_b) * G + g];
-                        const float2 m = float2(sm[size_t(row_b) * G + g]);
-                        const uchar4 b0 = as_type<uchar4>(w.x);
-                        const uchar4 b1 = as_type<uchar4>(w.y);
-                        const uchar4 b2 = as_type<uchar4>(w.z);
-                        const uchar4 b3 = as_type<uchar4>(w.w);
-                        const half d_lo = dot(half4(b0 & 15), xv[0]) + dot(half4(b1 & 15), xv[1])
-                                        + dot(half4(b2 & 15), xv[2]) + dot(half4(b3 & 15), xv[3]);
-                        const half d_hi = dot(half4(b0 >> 4), xv[4]) + dot(half4(b1 >> 4), xv[5])
-                                        + dot(half4(b2 >> 4), xv[6]) + dot(half4(b3 >> 4), xv[7]);
-                        acc2[r][v] += fma(m.x, float(d_lo) + float(d_hi), m.y * xsum);
-                    }
-                }
+        _Pragma("unroll")
+        for (int r = 0; r < GV_ROWS; ++r) {
+            const int row_a = row0 + r;
+            if (row_a >= p.N) break;
+            acc[r] += q4_group_dot(load_q4_group(W, sm, size_t(row_a) * G + g), xv, xsum);
+            if (paired) {
+                const int row_b = row_a + p.N;
+                acc2[r] += q4_group_dot(load_q4_group(W, sm, size_t(row_b) * G + g), xv, xsum);
             }
         }
     }
 
-    if (EPI == EPI_ARGMAX) {
-        // Fused partial argmax reduction per threadgroup (NV == 1)
-        threadgroup float sg_best_v[8];
-        threadgroup int sg_best_i[8];
-        const float inv = FUSED_NORM_ ? rsqrt(simd_sum(ss[0]) / float(p.K) + p.eps) : 1.0f;
-        float best_v = -INFINITY;
-        int best_i = row0;
-        _Pragma("unroll")
-        for (int r = 0; r < GV_ROWS; ++r) {
-            const float val = simd_sum(acc[r][0]) * inv;
-            const int n = row0 + r;
-            if (lane == 0 && n < p.N) {
-                if (val > best_v || (val == best_v && n < best_i)) {
-                    best_v = val;
-                    best_i = n;
-                }
-            }
-        }
-        if (lane == 0) {
-            sg_best_v[sg] = best_v;
-            sg_best_i[sg] = best_i;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0 && lane == 0) {
-            float bv = sg_best_v[0];
-            int bi = sg_best_i[0];
-            for (uint s = 1; s < nsg; ++s) {
-                const float ov = sg_best_v[s];
-                const int oi = sg_best_i[s];
-                if (ov > bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            ((device ArgmaxPair *)out)[tg] = ArgmaxPair{bv, bi};
-        }
-        return;
-    }
-
-    for (int v = 0; v < NV; ++v) {
-        if (v >= M) break;
-        const float inv = FUSED_NORM_ ? rsqrt(simd_sum(ss[v]) / float(p.K) + p.eps) : 1.0f;
-        _Pragma("unroll")
-        for (int r = 0; r < GV_ROWS; ++r) {
-            const float a = simd_sum(acc[r][v]) * inv;
-            const float b = paired ? (simd_sum(acc2[r][v]) * inv) : 0.0f;
-            const int n = row0 + r;
-            if (lane != 0 || n >= p.N) continue;
-            const int o = v * p.N + n;
-            if (EPI == EPI_SWIGLU) {
-                ((device half *)out)[o] = half(silu_f(a) * b);
-            } else if (EPI == EPI_RESIDUAL) {
-                ((device float *)out)[o] = fma(p.res_scale, a, ((device float *)out)[o]);
-            } else if (EPI == EPI_FLOAT) {
-                ((device float *)out)[o] = a;
-            } else {
-                ((device half *)out)[o] = half(a);
-            }
+    _Pragma("unroll")
+    for (int r = 0; r < GV_ROWS; ++r) {
+        const float a = simd_sum(acc[r]);
+        const float b = paired ? simd_sum(acc2[r]) : 0.0f;
+        const int n = row0 + r;
+        if (lane == 0 && n < p.N) {
+            write_q4_epilogue(out, n, a, b, p.res_scale);
         }
     }
 }
@@ -919,7 +773,6 @@ kernel void dec_rmsnorm(device const float *x [[buffer(0)]],
     device const float4 *wr = (device const float4 *)w;
     device half4 *yr = (device half4 *)(y + size_t(row) * 1024);
 
-    // D == 1024 -> D4 == 256 -> exactly 1 float4 per thread!
     const float4 v = xr[tid];
     float ss = simd_sum(dot(v, v));
     if (lane == 0) part[sg] = ss;
@@ -933,7 +786,7 @@ kernel void dec_rmsnorm(device const float *x [[buffer(0)]],
     yr[tid] = half4(v * part[0] * wr[tid]);
 }
 
-// Dedicated TG-cached Q4 LM head with pre-normed FP16 input + partial argmax (K == 1024, only 4 KB TG memory).
+// TG-cached Q4 LM head with pre-normed FP16 input + partial argmax (K == 1024).
 template <int GV_ROWS>
 kernel void gemv_q4_head(device const uint4 *W [[buffer(0)]],
                          device const half *xin [[buffer(1)]],
@@ -955,7 +808,6 @@ kernel void gemv_q4_head(device const uint4 *W [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int row0 = int(tg * nsg + sg) * GV_ROWS;
-
     const int g = int(lane);
     threadgroup const half4 *xg = (threadgroup const half4 *)(xtg + g * 32);
     half4 xv[8];
@@ -973,17 +825,7 @@ kernel void gemv_q4_head(device const uint4 *W [[buffer(0)]],
     for (int r = 0; r < GV_ROWS; ++r) {
         const int n = row0 + r;
         if (n >= p.N) break;
-        const uint4 w = W[size_t(n) * 32 + g];
-        const float2 m = float2(sm[size_t(n) * 32 + g]);
-        const uchar4 b0 = as_type<uchar4>(w.x);
-        const uchar4 b1 = as_type<uchar4>(w.y);
-        const uchar4 b2 = as_type<uchar4>(w.z);
-        const uchar4 b3 = as_type<uchar4>(w.w);
-        const half d_lo = dot(half4(b0 & 15), xv[0]) + dot(half4(b1 & 15), xv[1])
-                        + dot(half4(b2 & 15), xv[2]) + dot(half4(b3 & 15), xv[3]);
-        const half d_hi = dot(half4(b0 >> 4), xv[4]) + dot(half4(b1 >> 4), xv[5])
-                        + dot(half4(b2 >> 4), xv[6]) + dot(half4(b3 >> 4), xv[7]);
-        const float val = simd_sum(fma(m.x, float(d_lo) + float(d_hi), m.y * xsum));
+        const float val = simd_sum(q4_group_dot(load_q4_group(W, sm, size_t(n) * 32 + g), xv, xsum));
         if (lane == 0 && (val > best_v || (val == best_v && n < best_i))) {
             best_v = val;
             best_i = n;
@@ -998,19 +840,16 @@ kernel void gemv_q4_head(device const uint4 *W [[buffer(0)]],
         float bv = sg_best_v[0];
         int bi = sg_best_i[0];
         for (uint s = 1; s < nsg; ++s) {
-            const float ov = sg_best_v[s];
-            const int oi = sg_best_i[s];
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
+            if (sg_best_v[s] > bv || (sg_best_v[s] == bv && sg_best_i[s] < bi)) {
+                bv = sg_best_v[s];
+                bi = sg_best_i[s];
             }
         }
         ((device ArgmaxPair *)out)[tg] = ArgmaxPair{bv, bi};
     }
 }
 
-// Weight-reuse multi-row Q4 GEMM for prompt prefill & lossless prefix verification (up to NV=16 rows):
-// loads & unpacks each Q4 weight block ONCE and multiplies across all M <= 16 rows (16x less weight bandwidth!).
+// Weight-reuse multi-row Q4 GEMM for prompt prefill & lossless prefix verification (M <= NV).
 template <int NV>
 kernel void gemv_q4_block(device const uint4 *W [[buffer(0)]],
                           device const half *xin [[buffer(1)]],
@@ -1031,62 +870,27 @@ kernel void gemv_q4_block(device const uint4 *W [[buffer(0)]],
     const int G = p.K >> 5;
     const int M = min(p.M, NV);
 
-    // Fast zero-spill path for K == 1024 (G == 32 -> 5 of 6 decoder matrices, including 8192-row SwiGLU!):
-    // only 1 K-group per lane, so we reduce & write each row `v` immediately with ZERO acc[NV]/acc2[NV] arrays!
+    // Zero-spill path for K == 1024 (1 group per lane): reduce & store each row immediately.
     if (G == 32) {
         const int g = int(lane);
-        const uint4 w = W[size_t(row) * 32 + g];
-        const float2 m = float2(sm[size_t(row) * 32 + g]);
-        const uchar4 b0 = as_type<uchar4>(w.x);
-        const uchar4 b1 = as_type<uchar4>(w.y);
-        const uchar4 b2 = as_type<uchar4>(w.z);
-        const uchar4 b3 = as_type<uchar4>(w.w);
-        const half4 w0 = half4(b0 & 15), w1 = half4(b1 & 15), w2 = half4(b2 & 15), w3 = half4(b3 & 15);
-        const half4 w4 = half4(b0 >> 4), w5 = half4(b1 >> 4), w6 = half4(b2 >> 4), w7 = half4(b3 >> 4);
-
-        half4 u0, u1, u2, u3, u4, u5, u6, u7;
-        float2 m2 = float2(0.0f);
+        const Q4Group ga = load_q4_group(W, sm, size_t(row) * 32 + g);
+        Q4Group gb;
         if (paired) {
-            const int row_b = row + p.N;
-            const uint4 wb = W[size_t(row_b) * 32 + g];
-            m2 = float2(sm[size_t(row_b) * 32 + g]);
-            const uchar4 c0 = as_type<uchar4>(wb.x);
-            const uchar4 c1 = as_type<uchar4>(wb.y);
-            const uchar4 c2 = as_type<uchar4>(wb.z);
-            const uchar4 c3 = as_type<uchar4>(wb.w);
-            u0 = half4(c0 & 15); u1 = half4(c1 & 15); u2 = half4(c2 & 15); u3 = half4(c3 & 15);
-            u4 = half4(c0 >> 4); u5 = half4(c1 >> 4); u6 = half4(c2 >> 4); u7 = half4(c3 >> 4);
+            gb = load_q4_group(W, sm, size_t(row + p.N) * 32 + g);
         }
 
         for (int v = 0; v < M; ++v) {
             device const half4 *xh = (device const half4 *)(xin + v * 1024 + g * 32);
-            const half4 x0 = xh[0], x1 = xh[1], x2 = xh[2], x3 = xh[3];
-            const half4 x4 = xh[4], x5 = xh[5], x6 = xh[6], x7 = xh[7];
-            const half4 xs4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+            half4 xv[8];
+            _Pragma("unroll")
+            for (int i = 0; i < 8; ++i) xv[i] = xh[i];
+            const half4 xs4 = (xv[0] + xv[1]) + (xv[2] + xv[3]) + (xv[4] + xv[5]) + (xv[6] + xv[7]);
             const float xsum = float(xs4.x + xs4.y) + float(xs4.z + xs4.w);
 
-            const half d_lo = dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
-            const half d_hi = dot(w4, x4) + dot(w5, x5) + dot(w6, x6) + dot(w7, x7);
-            const float a = simd_sum(fma(m.x, float(d_lo) + float(d_hi), m.y * xsum));
-
-            float b = 0.0f;
-            if (paired) {
-                const half e_lo = dot(u0, x0) + dot(u1, x1) + dot(u2, x2) + dot(u3, x3);
-                const half e_hi = dot(u4, x4) + dot(u5, x5) + dot(u6, x6) + dot(u7, x7);
-                b = simd_sum(fma(m2.x, float(e_lo) + float(e_hi), m2.y * xsum));
-            }
-
+            const float a = simd_sum(q4_group_dot(ga, xv, xsum));
+            const float b = paired ? simd_sum(q4_group_dot(gb, xv, xsum)) : 0.0f;
             if (lane == 0) {
-                const int o = v * p.N + row;
-                if (EPI == EPI_SWIGLU) {
-                    ((device half *)out)[o] = half(silu_f(a) * b);
-                } else if (EPI == EPI_RESIDUAL) {
-                    ((device float *)out)[o] = fma(p.res_scale, a, ((device float *)out)[o]);
-                } else if (EPI == EPI_FLOAT) {
-                    ((device float *)out)[o] = a;
-                } else {
-                    ((device half *)out)[o] = half(a);
-                }
+                write_q4_epilogue(out, v * p.N + row, a, b, p.res_scale);
             }
         }
         return;
@@ -1101,45 +905,23 @@ kernel void gemv_q4_block(device const uint4 *W [[buffer(0)]],
     }
 
     for (int g = int(lane); g < G; g += 32) {
-        // Load & unpack Q4 weights ONCE for all M rows!
-        const uint4 w = W[size_t(row) * G + g];
-        const float2 m = float2(sm[size_t(row) * G + g]);
-        const uchar4 b0 = as_type<uchar4>(w.x);
-        const uchar4 b1 = as_type<uchar4>(w.y);
-        const uchar4 b2 = as_type<uchar4>(w.z);
-        const uchar4 b3 = as_type<uchar4>(w.w);
-        const half4 w0 = half4(b0 & 15), w1 = half4(b1 & 15), w2 = half4(b2 & 15), w3 = half4(b3 & 15);
-        const half4 w4 = half4(b0 >> 4), w5 = half4(b1 >> 4), w6 = half4(b2 >> 4), w7 = half4(b3 >> 4);
-
-        half4 u0, u1, u2, u3, u4, u5, u6, u7;
-        float2 m2 = float2(0.0f);
+        const Q4Group ga = load_q4_group(W, sm, size_t(row) * G + g);
+        Q4Group gb;
         if (paired) {
-            const int row_b = row + p.N;
-            const uint4 wb = W[size_t(row_b) * G + g];
-            m2 = float2(sm[size_t(row_b) * G + g]);
-            const uchar4 c0 = as_type<uchar4>(wb.x);
-            const uchar4 c1 = as_type<uchar4>(wb.y);
-            const uchar4 c2 = as_type<uchar4>(wb.z);
-            const uchar4 c3 = as_type<uchar4>(wb.w);
-            u0 = half4(c0 & 15); u1 = half4(c1 & 15); u2 = half4(c2 & 15); u3 = half4(c3 & 15);
-            u4 = half4(c0 >> 4); u5 = half4(c1 >> 4); u6 = half4(c2 >> 4); u7 = half4(c3 >> 4);
+            gb = load_q4_group(W, sm, size_t(row + p.N) * G + g);
         }
 
         for (int v = 0; v < M; ++v) {
             device const half4 *xh = (device const half4 *)(xin + v * p.K + g * 32);
-            const half4 x0 = xh[0], x1 = xh[1], x2 = xh[2], x3 = xh[3];
-            const half4 x4 = xh[4], x5 = xh[5], x6 = xh[6], x7 = xh[7];
-            const half4 xs4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+            half4 xv[8];
+            _Pragma("unroll")
+            for (int i = 0; i < 8; ++i) xv[i] = xh[i];
+            const half4 xs4 = (xv[0] + xv[1]) + (xv[2] + xv[3]) + (xv[4] + xv[5]) + (xv[6] + xv[7]);
             const float xsum = float(xs4.x + xs4.y) + float(xs4.z + xs4.w);
 
-            const half d_lo = dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
-            const half d_hi = dot(w4, x4) + dot(w5, x5) + dot(w6, x6) + dot(w7, x7);
-            acc[v] += fma(m.x, float(d_lo) + float(d_hi), m.y * xsum);
-
+            acc[v] += q4_group_dot(ga, xv, xsum);
             if (paired) {
-                const half e_lo = dot(u0, x0) + dot(u1, x1) + dot(u2, x2) + dot(u3, x3);
-                const half e_hi = dot(u4, x4) + dot(u5, x5) + dot(u6, x6) + dot(u7, x7);
-                acc2[v] += fma(m2.x, float(e_lo) + float(e_hi), m2.y * xsum);
+                acc2[v] += q4_group_dot(gb, xv, xsum);
             }
         }
     }
@@ -1147,22 +929,13 @@ kernel void gemv_q4_block(device const uint4 *W [[buffer(0)]],
     for (int v = 0; v < M; ++v) {
         const float a = simd_sum(acc[v]);
         const float b = paired ? simd_sum(acc2[v]) : 0.0f;
-        if (lane != 0) continue;
-        const int o = v * p.N + row;
-        if (EPI == EPI_SWIGLU) {
-            ((device half *)out)[o] = half(silu_f(a) * b);
-        } else if (EPI == EPI_RESIDUAL) {
-            ((device float *)out)[o] = fma(p.res_scale, a, ((device float *)out)[o]);
-        } else if (EPI == EPI_FLOAT) {
-            ((device float *)out)[o] = a;
-        } else {
-            ((device half *)out)[o] = half(a);
+        if (lane == 0) {
+            write_q4_epilogue(out, v * p.N + row, a, b, p.res_scale);
         }
     }
 }
 
-// Multi-row LM head partial argmax for lossless prefix verification (M <= 16 rows).
-// Loads each Q4 head row ONCE for all M rows! Output: ArgmaxPair[M][num_blocks].
+// Multi-row LM head partial argmax for lossless prefix verification (M <= NV).
 template <int GV_ROWS, int NV>
 kernel void gemv_q4_head_block(device const uint4 *W [[buffer(0)]],
                                device const half *xin [[buffer(1)]],
@@ -1190,24 +963,16 @@ kernel void gemv_q4_head_block(device const uint4 *W [[buffer(0)]],
     for (int r = 0; r < GV_ROWS; ++r) {
         const int n = row0 + r;
         if (n >= p.N) break;
-        const uint4 w = W[size_t(n) * 32 + g];
-        const float2 m = float2(sm[size_t(n) * 32 + g]);
-        const uchar4 b0 = as_type<uchar4>(w.x);
-        const uchar4 b1 = as_type<uchar4>(w.y);
-        const uchar4 b2 = as_type<uchar4>(w.z);
-        const uchar4 b3 = as_type<uchar4>(w.w);
-        const half4 w0 = half4(b0 & 15), w1 = half4(b1 & 15), w2 = half4(b2 & 15), w3 = half4(b3 & 15);
-        const half4 w4 = half4(b0 >> 4), w5 = half4(b1 >> 4), w6 = half4(b2 >> 4), w7 = half4(b3 >> 4);
+        const Q4Group grp = load_q4_group(W, sm, size_t(n) * 32 + g);
 
         for (int v = 0; v < M; ++v) {
             device const half4 *xh = (device const half4 *)(xin + v * 1024 + g * 32);
-            const half4 x0 = xh[0], x1 = xh[1], x2 = xh[2], x3 = xh[3];
-            const half4 x4 = xh[4], x5 = xh[5], x6 = xh[6], x7 = xh[7];
-            const half4 xs4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+            half4 xv[8];
+            _Pragma("unroll")
+            for (int i = 0; i < 8; ++i) xv[i] = xh[i];
+            const half4 xs4 = (xv[0] + xv[1]) + (xv[2] + xv[3]) + (xv[4] + xv[5]) + (xv[6] + xv[7]);
             const float xsum = float(xs4.x + xs4.y) + float(xs4.z + xs4.w);
-            const half d_lo = dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
-            const half d_hi = dot(w4, x4) + dot(w5, x5) + dot(w6, x6) + dot(w7, x7);
-            const float val = simd_sum(fma(m.x, float(d_lo) + float(d_hi), m.y * xsum));
+            const float val = simd_sum(q4_group_dot(grp, xv, xsum));
             if (lane == 0 && (val > best_v[v] || (val == best_v[v] && n < best_i[v]))) {
                 best_v[v] = val;
                 best_i[v] = n;
@@ -1238,9 +1003,8 @@ kernel void gemv_q4_head_block(device const uint4 *W [[buffer(0)]],
     }
 }
 
-template [[host_name("gemv_q4_r1")]]       kernel void gemv_q4<1, 1>(device const uint4 *, device const void *, device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
-template [[host_name("gemv_q4_r2")]]       kernel void gemv_q4<2, 1>(device const uint4 *, device const void *, device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
-template [[host_name("gemv_q4_r4")]]       kernel void gemv_q4<4, 1>(device const uint4 *, device const void *, device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+template [[host_name("gemv_q4_r1")]]       kernel void gemv_q4<1>(device const uint4 *, device const half *, device const half2 *, device void *, constant GemvParams &, device const DecState *, uint, uint, uint, uint);
+template [[host_name("gemv_q4_r2")]]       kernel void gemv_q4<2>(device const uint4 *, device const half *, device const half2 *, device void *, constant GemvParams &, device const DecState *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_head_r8")]]  kernel void gemv_q4_head<8>(device const uint4 *, device const half *, device const half2 *, device void *, constant GemvParams &, device const DecState *, uint, uint, uint, uint, uint);
 template [[host_name("gemv_q4_block16")]]  kernel void gemv_q4_block<16>(device const uint4 *, device const half *, device const half2 *, device void *, constant GemvParams &, device const DecState *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_head_b16")]] kernel void gemv_q4_head_block<8, 16>(device const uint4 *, device const half *, device const half2 *, device ArgmaxPair *, constant GemvParams &, constant int &, uint, uint, uint, uint);
@@ -1289,7 +1053,6 @@ inline void norm_rope128(device const half *v,
 }
 
 // Flash-Decoding attention over `nkeys` for 1 head (HD=128) using NSG simdgroups + fast::exp2.
-// `q` is pre-scaled by rsqrt(128) * log2(e).
 template <int NSG>
 inline float attend_dec(threadgroup const float *q,
                         device const half *K,
@@ -1356,8 +1119,6 @@ inline float attend_dec(threadgroup const float *q,
     return (L > 0.0f) ? (acc / L) : 0.0f;
 }
 
-// Single-token fused Q/K norm + RoPE + KV-cache write + GQA self-attention.
-// Grid 8 x 256 threads (8 simdgroups).
 kernel void dec_self_attn_one(device const half *qkv [[buffer(0)]],
                               device const float *qw [[buffer(1)]],
                               device const float *kw [[buffer(2)]],
@@ -1404,18 +1165,16 @@ kernel void dec_self_attn_one(device const half *qkv [[buffer(0)]],
     if (tid < uint(HD)) out[h * HD + tid] = half(o);
 }
 
-// Decoder cross-attention: fused Q RMSNorm + Flash-Decoding over encoder K/V + lightweight
-// peak audio frame alignment tracking (zero extra global reads!).
-// Grid (8 heads, M rows) x 512 threads (16 simdgroups).
+// Decoder cross-attention: fused Q RMSNorm + Flash-Decoding + peak audio frame alignment tracking.
 kernel void dec_cross_attn(device const half *qin [[buffer(0)]],
                            device const float *qw [[buffer(1)]],
-                           device const half *kv [[buffer(2)]], // [S][2048]
+                           device const half *kv [[buffer(2)]],          // [S][2048]
                            device half *out [[buffer(3)]],
                            device const DecState *st [[buffer(4)]],
                            constant int &S [[buffer(5)]],
                            constant float &eps [[buffer(6)]],
-                           device float2 *align_out [[buffer(7)]], // [MAX_DECODE_STEPS][num_layers][8] -> (peak_frame, peak_weight)
-                           constant int4 &align_info [[buffer(8)]], // (layer_idx, num_layers, pos0_or_neg1, 0)
+                           device float2 *align_out [[buffer(7)]],       // [MAX_DECODE_STEPS][num_layers][8]
+                           constant int4 &align_info [[buffer(8)]],      // (layer_idx, num_layers, pos0_or_neg1, 0)
                            uint2 tg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]],
@@ -1528,14 +1287,13 @@ kernel void dec_cross_attn(device const half *qin [[buffer(0)]],
     }
 }
 
-// Embed M tokens starting at pos0 into FP32 x[0..M, 1024] AND fuse Layer-0 self_norm into FP16 xdn[0..M, 1024].
-// Grid (M) x 256 threads.
+// Embed M tokens starting at pos0 into FP32 x and fuse Layer-0 self_norm into FP16 xdn.
 kernel void dec_embed_range_norm0(device const half *E [[buffer(0)]],
                                   device const int *tokens [[buffer(1)]],
                                   device const float *norm0 [[buffer(2)]],
                                   device float *x [[buffer(3)]],
                                   device half *xdn [[buffer(4)]],
-                                  constant int2 &pm [[buffer(5)]], // (pos0, M)
+                                  constant int2 &pm [[buffer(5)]],
                                   constant float &eps [[buffer(6)]],
                                   uint row [[threadgroup_position_in_grid]],
                                   uint tid [[thread_position_in_threadgroup]],
@@ -1564,8 +1322,6 @@ kernel void dec_embed_range_norm0(device const half *E [[buffer(0)]],
     yr[tid] = half4(v * part[0] * nw[tid]);
 }
 
-// Explicit-pos0 prompt/verify prep: Q & K norm + RoPE at pos = pm.x + row, K & V written to cache.
-// Grid (12, M) x 32.
 kernel void dec_prep_range(device half *qkv [[buffer(0)]],
                            device const float *qw [[buffer(1)]],
                            device const float *kw [[buffer(2)]],
@@ -1575,7 +1331,7 @@ kernel void dec_prep_range(device half *qkv [[buffer(0)]],
                            device half *cacheV [[buffer(6)]],
                            device const DecState *st [[buffer(7)]],
                            constant float &eps [[buffer(8)]],
-                           constant int2 &pm [[buffer(9)]], // (pos0, M)
+                           constant int2 &pm [[buffer(9)]],
                            uint2 tg [[threadgroup_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]])
 {
@@ -1608,13 +1364,12 @@ kernel void dec_prep_range(device half *qkv [[buffer(0)]],
     }
 }
 
-// Explicit-pos0 multi-row causal self-attention: Grid (8, M) x 256 threads (8 simdgroups).
 kernel void dec_self_attn_range(device const half *qkv [[buffer(0)]],
                                 device const half *cacheK [[buffer(1)]],
                                 device const half *cacheV [[buffer(2)]],
                                 device half *out [[buffer(3)]],
                                 device const DecState *st [[buffer(4)]],
-                                constant int2 &pm [[buffer(5)]], // (pos0, M)
+                                constant int2 &pm [[buffer(5)]],
                                 uint2 tg [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]],
@@ -1642,7 +1397,6 @@ kernel void dec_self_attn_range(device const half *qkv [[buffer(0)]],
     if (tid < uint(HD)) out[row * 1024 + h * HD + tid] = half(o);
 }
 
-// Reduce partial argmax blocks for M verified rows in parallel. Grid (M) x 256 threads.
 kernel void dec_argmax_rows(device const ArgmaxPair *partials [[buffer(0)]],
                             device int *pred_tokens [[buffer(1)]],
                             constant int3 &params [[buffer(2)]], // (num_blocks, pos0, M)
@@ -1693,9 +1447,7 @@ kernel void dec_argmax_rows(device const ArgmaxPair *partials [[buffer(0)]],
     }
 }
 
-// Finalize decode step from partial argmax blocks, write next token, check EOS/maxLen,
-// reload next token's 1024-dim embedding into x[0..1024], AND fuse Layer-0 self_norm into xdn[0..1024]!
-// Grid 1 x 1024 threads.
+// Finalize decode step, check EOS/maxLen, reload next embedding, and fuse Layer-0 self_norm.
 kernel void dec_next_reduced(device const ArgmaxPair *partials [[buffer(0)]],
                              device int *tokens [[buffer(1)]],
                              device DecState *st [[buffer(2)]],
@@ -1759,7 +1511,6 @@ kernel void dec_next_reduced(device const ArgmaxPair *partials [[buffer(0)]],
         return;
     }
 
-    // Load embedding AND immediately compute Layer-0 self_norm into xdn[0..1024] (saves 1 dispatch/token!)
     const float val = float(E[size_t(next_tok) * 1024 + tid]);
     x[tid] = val;
     float ss = simd_sum(val * val);
@@ -1776,29 +1527,29 @@ kernel void dec_next_reduced(device const ArgmaxPair *partials [[buffer(0)]],
 }
 
 // =================================================================================================
-// 10. One-Time GPU Weight Packing Kernels (BF16 safetensors -> INT8 / Q4 cache in ~1s even in debug)
+// 10. One-Time GPU Weight Packing Kernels (BF16/F32 -> INT8 / Q4)
 // =================================================================================================
 
-inline float bf16_to_f32(ushort bits) {
-    return as_type<float>(uint(bits) << 16);
-}
+inline float bf16_to_f32(ushort bits) { return as_type<float>(uint(bits) << 16); }
+inline float load_as_f32(ushort v)    { return bf16_to_f32(v); }
+inline float load_as_f32(float v)     { return v; }
 
-// Per-row symmetric INT8 quantization of BF16 matrix [rows, K]. Grid (rows) x 256 threads.
-kernel void pack_bf16_to_i8(device const ushort *src [[buffer(0)]],
-                            device int8_t *dst_q [[buffer(1)]],
-                            device float *dst_s [[buffer(2)]],
-                            constant int &K [[buffer(3)]],
-                            uint row [[threadgroup_position_in_grid]],
-                            uint tid [[thread_position_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]],
-                            uint sg [[simdgroup_index_in_threadgroup]])
+template <typename T>
+kernel void pack_to_i8(device const T *src [[buffer(0)]],
+                       device int8_t *dst_q [[buffer(1)]],
+                       device float *dst_s [[buffer(2)]],
+                       constant int &K [[buffer(3)]],
+                       uint row [[threadgroup_position_in_grid]],
+                       uint tid [[thread_position_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float part[8];
-    device const ushort *srow = src + size_t(row) * K;
+    device const T *srow = src + size_t(row) * K;
     device int8_t *qrow = dst_q + size_t(row) * K;
     float mx = 0.0f;
     for (int i = int(tid); i < K; i += 256) {
-        mx = max(mx, abs(bf16_to_f32(srow[i])));
+        mx = max(mx, abs(load_as_f32(srow[i])));
     }
     mx = simd_max(mx);
     if (lane == 0) part[sg] = mx;
@@ -1807,41 +1558,15 @@ kernel void pack_bf16_to_i8(device const ushort *src [[buffer(0)]],
     for (int g = 0; g < 8; ++g) M = max(M, part[g]);
     const float inv = (M > 0.0f) ? (127.0f / M) : 0.0f;
     for (int i = int(tid); i < K; i += 256) {
-        qrow[i] = int8_t(clamp(rint(bf16_to_f32(srow[i]) * inv), -127.0f, 127.0f));
+        qrow[i] = int8_t(clamp(rint(load_as_f32(srow[i]) * inv), -127.0f, 127.0f));
     }
     if (tid == 0) dst_s[row] = M / 127.0f;
 }
 
-// Per-row symmetric INT8 quantization of FP32 matrix [rows, K]. Grid (rows) x 256 threads.
-kernel void pack_f32_to_i8(device const float *src [[buffer(0)]],
-                           device int8_t *dst_q [[buffer(1)]],
-                           device float *dst_s [[buffer(2)]],
-                           constant int &K [[buffer(3)]],
-                           uint row [[threadgroup_position_in_grid]],
-                           uint tid [[thread_position_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]],
-                           uint sg [[simdgroup_index_in_threadgroup]])
-{
-    threadgroup float part[8];
-    device const float *srow = src + size_t(row) * K;
-    device int8_t *qrow = dst_q + size_t(row) * K;
-    float mx = 0.0f;
-    for (int i = int(tid); i < K; i += 256) {
-        mx = max(mx, abs(srow[i]));
-    }
-    mx = simd_max(mx);
-    if (lane == 0) part[sg] = mx;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float M = 0.0f;
-    for (int g = 0; g < 8; ++g) M = max(M, part[g]);
-    const float inv = (M > 0.0f) ? (127.0f / M) : 0.0f;
-    for (int i = int(tid); i < K; i += 256) {
-        qrow[i] = int8_t(clamp(rint(srow[i] * inv), -127.0f, 127.0f));
-    }
-    if (tid == 0) dst_s[row] = M / 127.0f;
-}
+template [[host_name("pack_bf16_to_i8")]] kernel void pack_to_i8<ushort>(device const ushort *, device int8_t *, device float *, constant int &, uint, uint, uint, uint);
+template [[host_name("pack_f32_to_i8")]]  kernel void pack_to_i8<float>(device const float *, device int8_t *, device float *, constant int &, uint, uint, uint, uint);
 
-// Asymmetric Q4 group-32 quantization of BF16 matrix [rows, K]. 1 thread per (group, row).
+// Asymmetric Q4 group-32 quantization of BF16 matrix [rows, K].
 kernel void pack_bf16_to_q4(device const ushort *src [[buffer(0)]],
                             device uchar *dst_q [[buffer(1)]],
                             device half2 *dst_sm [[buffer(2)]],
@@ -1879,7 +1604,7 @@ kernel void pack_bf16_to_q4(device const ushort *src [[buffer(0)]],
 kernel void pack_bf16_matmul_f32(device const ushort *A [[buffer(0)]],
                                  device const ushort *B [[buffer(1)]],
                                  device float *C [[buffer(2)]],
-                                 constant int3 &dims [[buffer(3)]], // (M, N, K)
+                                 constant int3 &dims [[buffer(3)]],
                                  uint2 gid [[thread_position_in_grid]])
 {
     const int M = dims.x, N = dims.y, K = dims.z;

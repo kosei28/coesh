@@ -1,51 +1,45 @@
-import { invoke } from "@tauri-apps/api/core";
-import { createSignal, onSettled } from "solid-js";
+import { createStore, onSettled, reconcile } from "solid-js";
 import { SettingsWindow } from "./components/SettingsWindow.tsx";
 import { VoiceHud } from "./components/VoiceHud.tsx";
 import {
   fetchInitialHudState,
-  isTauriRuntime,
+  logFrontend,
   subscribeHudState,
 } from "./lib/tauri.ts";
-import { INITIAL_HUD_STATE, type HudState } from "./types/hud.ts";
-
-function logToHost(message: string) {
-  if (isTauriRuntime()) {
-    void invoke("log_frontend", { message });
-  }
-}
+import { INITIAL_HUD_STATE, type HudState } from "./types/index.ts";
 
 function OverlayView() {
-  const [hud, setHud] = createSignal<HudState>(INITIAL_HUD_STATE);
+  const [hud, setHud] = createStore<HudState>(
+    structuredClone(INITIAL_HUD_STATE),
+  );
 
   onSettled(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
 
     const onError = (e: ErrorEvent) =>
-      logToHost(`window.error: ${e.message} (${e.filename}:${e.lineno})`);
+      logFrontend(`window.error: ${e.message} (${e.filename}:${e.lineno})`);
     const onRejection = (e: PromiseRejectionEvent) =>
-      logToHost(`unhandledrejection: ${String(e.reason)}`);
+      logFrontend(`unhandledrejection: ${String(e.reason)}`);
     window.addEventListener("error", onError);
     window.addEventListener("unhandledrejection", onRejection);
 
     void fetchInitialHudState()
       .then((initial) => {
-        if (active) setHud(initial);
+        if (active) setHud(reconcile(initial));
       })
-      .catch((err) => logToHost(`fetchInitialHudState failed: ${String(err)}`));
+      .catch((err) =>
+        logFrontend(`fetchInitialHudState failed: ${String(err)}`),
+      );
 
     void subscribeHudState((next) => {
-      if (active) setHud(next);
+      if (active) setHud(reconcile(next));
     })
       .then((fn) => {
-        if (active) {
-          unlisten = fn;
-        } else {
-          fn();
-        }
+        if (active) unlisten = fn;
+        else fn();
       })
-      .catch((err) => logToHost(`subscribeHudState failed: ${String(err)}`));
+      .catch((err) => logFrontend(`subscribeHudState failed: ${String(err)}`));
 
     return () => {
       active = false;
@@ -55,7 +49,7 @@ function OverlayView() {
     };
   });
 
-  return <VoiceHud state={hud()} />;
+  return <VoiceHud state={hud} />;
 }
 
 export function App() {
@@ -64,9 +58,5 @@ export function App() {
       ? new URLSearchParams(window.location.search).get("view")
       : null;
 
-  return view === "settings" || view === "setup" ? (
-    <SettingsWindow />
-  ) : (
-    <OverlayView />
-  );
+  return view === "settings" ? <SettingsWindow /> : <OverlayView />;
 }

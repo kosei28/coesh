@@ -12,8 +12,9 @@ import {
   Switch,
 } from "solid-js";
 import { css } from "../../styled-system/css";
+import { token } from "../../styled-system/tokens";
 import { updateOverlayCardRect } from "../lib/tauri.ts";
-import type { HudState } from "../types/hud.ts";
+import type { HudState } from "../types/index.ts";
 import { WaveformMeter } from "./WaveformMeter.tsx";
 
 interface VoiceHudProps {
@@ -76,16 +77,17 @@ export function VoiceHud(props: VoiceHudProps) {
     },
   );
 
-  // Auto-scroll transcript container smoothly on new text without touching ResizeObserver.
+  // Keep the transcript scrolled to the latest line whenever displayed text updates.
   createEffect(
-    () => [
-      props.state.visible,
-      props.state.committedText,
-      props.state.provisionalText,
-      props.state.llmOutput,
-    ],
-    () => {
-      if (transcriptEl) {
+    () =>
+      [
+        props.state.visible,
+        props.state.committedText,
+        props.state.provisionalText,
+        props.state.llmOutput,
+      ] as const,
+    ([visible]) => {
+      if (visible && transcriptEl) {
         transcriptEl.scrollTop = transcriptEl.scrollHeight;
       }
     },
@@ -111,13 +113,13 @@ export function VoiceHud(props: VoiceHudProps) {
   const accentColor = createMemo(() => {
     switch (props.state.phase) {
       case "error":
-        return "var(--colors-accent-error)";
+        return token("colors.accent.error");
       case "reviewing":
-        return "var(--colors-accent-success)";
+        return token("colors.accent.success");
       default:
         return isEdit()
-          ? "var(--colors-accent-edit)"
-          : "var(--colors-accent-dictate)";
+          ? token("colors.accent.edit")
+          : token("colors.accent.dictate");
     }
   });
 
@@ -227,7 +229,6 @@ export function VoiceHud(props: VoiceHudProps) {
                 <WaveformMeter
                   level={props.state.audioLevel}
                   mode={props.state.mode}
-                  active={true}
                 />
               </Match>
               <Match when={isBusy()}>
@@ -244,7 +245,7 @@ export function VoiceHud(props: VoiceHudProps) {
                       width: "100%",
                       height: "3.5px",
                       borderRadius: "pill",
-                      bg: "rgba(255, 255, 255, 0.1)",
+                      bg: "surface.control",
                       overflow: "hidden",
                       position: "relative",
                     })}
@@ -267,7 +268,7 @@ export function VoiceHud(props: VoiceHudProps) {
             </Switch>
           </header>
 
-          {/* Subtle single-line context strip (AI Edit selection/instruction, or raw speech while polish is thinking) */}
+          {/* Context strip (AI Edit selection/instruction, or raw speech during polishing) */}
           <Show when={contextSubline().length > 0}>
             <div
               class={css({
@@ -300,6 +301,7 @@ export function VoiceHud(props: VoiceHudProps) {
             <Switch>
               <Match when={props.state.phase === "error"}>
                 <div
+                  role="alert"
                   class={css({
                     padding: "7px 10px",
                     borderRadius: "9px",
@@ -326,7 +328,7 @@ export function VoiceHud(props: VoiceHudProps) {
                   when={props.state.llmOutput.length > 0}
                   fallback={
                     <span class={css({ color: "fg.subtle", fontSize: "13.5px" })}>
-                      {props.state.isThinking ? "Thinking…" : "…"}
+                      {props.state.isThinking ? "思考中…" : "…"}
                     </span>
                   }
                 >

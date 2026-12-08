@@ -19,7 +19,6 @@
     "@tauri-apps/api": "^2.13.0",
     "@ui-sdk/core": "0.1.0-beta.24",
     "@ui-sdk/solid": "0.1.0-beta.24",
-    "lucide": "^1.88.0",
     "solid-js": "^2.0.5"
   },
   "devDependencies": {

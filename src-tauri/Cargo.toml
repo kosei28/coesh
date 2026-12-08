@@ -19,14 +19,12 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "stream", "default-tls"] }
 futures-util = "0.3"
 async-trait = "0.1"
-thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cpal = "0.18"
 hound = "3"
 dirs = "7"
-uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.13"
 safetensors = "0.8"
 memmap2 = "0.9"
@@ -36,8 +34,8 @@ tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDictionary", "NSValue", "NSGeometry", "NSError"] }
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSPanel", "NSColor", "NSPasteboard", "NSApplication", "NSRunningApplication", "NSScreen", "NSResponder"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry", "NSError"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSColor", "NSPasteboard", "NSScreen"] }
 objc2-metal = { version = "0.3", features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLLibrary", "MTLFunctionConstantValues", "MTLTypes", "MTLResource", "MTLDataType"] }
 
 [profile.dev.package."*"]

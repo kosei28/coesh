@@ -4,16 +4,15 @@ use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// Do not intercept Enter or Escape (normal pass-through).
+/// Do not intercept keys (normal pass-through).
 pub const INTERCEPT_NONE: u8 = 0;
-/// Intercept Escape/cancel only (e.g. during AI editing to cancel immediately).
-pub const INTERCEPT_ESC_ONLY: u8 = 1;
-/// Intercept both confirm and cancel shortcuts during AI edit review.
+/// Capture keyboard input during active voice input / polishing / AI generation:
+/// fires `CancelEdit` on the cancel shortcut and absorbs other non-shortcut keys so
+/// foreground focus and selection are never disturbed.
+pub const INTERCEPT_CANCEL_ONLY: u8 = 1;
+/// Capture keyboard input during AI edit review: fires `ConfirmEdit` / `CancelEdit`
+/// on the configured shortcuts and absorbs other non-shortcut keys.
 pub const INTERCEPT_REVIEW: u8 = 2;
-/// Capture keyboard input during active voice input (Listening / Polishing):
-/// Cancel shortcut aborts cleanly without reaching the foreground app, and other
-/// non-shortcut keystrokes are absorbed so background focus is never disturbed.
-pub const INTERCEPT_VOICE_INPUT: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyEvent {
@@ -205,6 +204,7 @@ mod imp {
         shortcuts: Arc<RwLock<ActiveShortcuts>>,
         intercept_mode: Arc<AtomicU8>,
         capture_active: Arc<AtomicBool>,
+        has_pending_modifier: AtomicBool,
         capture_scratch: Mutex<CaptureScratch>,
         tx: mpsc::UnboundedSender<HotkeyEvent>,
         is_pressed: AtomicBool,
@@ -260,8 +260,10 @@ mod imp {
                     let mut scratch = ctx.capture_scratch.lock();
                     if now_down {
                         scratch.pending_modifier = Some(modifier);
+                        ctx.has_pending_modifier.store(true, Ordering::Release);
                     } else if scratch.pending_modifier == Some(modifier) {
                         scratch.pending_modifier = None;
+                        ctx.has_pending_modifier.store(false, Ordering::Release);
                         if ctx.capture_active.swap(false, Ordering::AcqRel) {
                             let _ = ctx
                                 .tx
@@ -276,6 +278,7 @@ mod imp {
             if event_type == K_CG_EVENT_KEY_DOWN {
                 let mut scratch = ctx.capture_scratch.lock();
                 scratch.pending_modifier = None;
+                ctx.has_pending_modifier.store(false, Ordering::Release);
                 let modifiers = extract_combo_modifiers(flags);
                 if ctx.capture_active.swap(false, Ordering::AcqRel) {
                     ctx.swallow_key_up.store(keycode, Ordering::Release);
@@ -292,15 +295,12 @@ mod imp {
                 return std::ptr::null_mut();
             }
             return event;
-        } else {
-            // Ensure stale pending modifier is cleared when capture is cancelled externally.
-            let mut scratch = ctx.capture_scratch.lock();
-            if scratch.pending_modifier.is_some() {
-                scratch.pending_modifier = None;
-            }
+        } else if ctx.has_pending_modifier.swap(false, Ordering::AcqRel) {
+            // Clear any stale pending modifier once when capture is cancelled externally.
+            ctx.capture_scratch.lock().pending_modifier = None;
         }
 
-        let shortcuts = ctx.shortcuts.read().clone();
+        let shortcuts = ctx.shortcuts.read();
 
         // 1. Process push-to-talk shortcut state transitions so it always works.
         let mut is_ptt_key = false;
@@ -355,21 +355,22 @@ mod imp {
         if mode != INTERCEPT_NONE && !is_ptt_key {
             // Check modifier-only confirm/cancel bindings on FLAGS_CHANGED key-down
             if event_type == K_CG_EVENT_FLAGS_CHANGED {
-                if mode == INTERCEPT_REVIEW {
-                    if let ShortcutConfig::ModifierOnly { modifier } = shortcuts.confirm {
-                        if keycode == modifier.keycode() && modifier_is_down(modifier, flags) {
-                            ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
-                            let _ = ctx.tx.send(HotkeyEvent::ConfirmEdit);
-                            return event;
-                        }
-                    }
+                if mode == INTERCEPT_REVIEW
+                    && let ShortcutConfig::ModifierOnly { modifier } = shortcuts.confirm
+                    && keycode == modifier.keycode()
+                    && modifier_is_down(modifier, flags)
+                {
+                    ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
+                    let _ = ctx.tx.send(HotkeyEvent::ConfirmEdit);
+                    return event;
                 }
-                if let ShortcutConfig::ModifierOnly { modifier } = shortcuts.cancel {
-                    if keycode == modifier.keycode() && modifier_is_down(modifier, flags) {
-                        ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
-                        let _ = ctx.tx.send(HotkeyEvent::CancelEdit);
-                        return event;
-                    }
+                if let ShortcutConfig::ModifierOnly { modifier } = shortcuts.cancel
+                    && keycode == modifier.keycode()
+                    && modifier_is_down(modifier, flags)
+                {
+                    ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
+                    let _ = ctx.tx.send(HotkeyEvent::CancelEdit);
+                    return event;
                 }
                 return event;
             }
@@ -424,6 +425,7 @@ mod imp {
                     shortcuts,
                     intercept_mode,
                     capture_active,
+                    has_pending_modifier: AtomicBool::new(false),
                     capture_scratch: Mutex::new(CaptureScratch {
                         pending_modifier: None,
                     }),
@@ -475,6 +477,8 @@ mod imp {
                     if source.is_null() {
                         let msg = "Failed to create CFRunLoopSource for CGEventTap".to_string();
                         error!("{msg}");
+                        crate::macos::CFRelease(port);
+                        let _ = Box::from_raw(ctx_ptr as *mut TapContext);
                         let _ = ready_tx.send(Err(msg));
                         return;
                     }
@@ -522,5 +526,35 @@ mod tests {
             36,
             MASK_COMMAND | MASK_OPTION
         ));
+
+        // Fn is required when bound, but harmlessly ignored when unbound (macOS sets mask 0x0080_0000 on arrow/function keys).
+        const MASK_FN: u64 = 0x0080_0000;
+        assert!(matches_key_combo(122, &[], 122, MASK_FN));
+        assert!(matches_key_combo(122, &[ModifierKey::Fn], 122, MASK_FN));
+        assert!(!matches_key_combo(122, &[ModifierKey::Fn], 122, 0));
+
+        // Canonical macOS modifier order: Control -> Option -> Shift -> Command (Fn excluded from combos).
+        assert_eq!(
+            extract_combo_modifiers(MASK_COMMAND | MASK_SHIFT | MASK_FN),
+            vec![ModifierKey::LeftShift, ModifierKey::LeftCommand]
+        );
+        // Right-side device flags preserve exact left/right handedness.
+        let right_flags = MASK_CONTROL
+            | ModifierKey::RightControl.device_flag_mask()
+            | MASK_OPTION
+            | ModifierKey::RightOption.device_flag_mask()
+            | MASK_SHIFT
+            | ModifierKey::RightShift.device_flag_mask()
+            | MASK_COMMAND
+            | ModifierKey::RightCommand.device_flag_mask();
+        assert_eq!(
+            extract_combo_modifiers(right_flags),
+            vec![
+                ModifierKey::RightControl,
+                ModifierKey::RightOption,
+                ModifierKey::RightShift,
+                ModifierKey::RightCommand,
+            ]
+        );
     }
 }

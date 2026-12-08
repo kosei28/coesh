@@ -140,7 +140,6 @@ fn current_mouse_cocoa_location() -> Option<(f64, f64)> {
     unsafe extern "C" {
         fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
-        fn CFRelease(cf: *const c_void);
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> CGRect;
     }
@@ -151,7 +150,7 @@ fn current_mouse_cocoa_location() -> Option<(f64, f64)> {
             return None;
         }
         let cg_pt = CGEventGetLocation(ev);
-        CFRelease(ev);
+        crate::macos::CFRelease(ev);
         let primary_h = CGDisplayBounds(CGMainDisplayID()).size.height;
         Some((cg_pt.x, primary_h - cg_pt.y))
     }
@@ -172,13 +171,13 @@ fn compute_should_ignore_mouse(state: &HitState) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn sync_mouse_passthrough(window: &WebviewWindow, controller: &OverlayHitController, force: bool) {
+fn sync_mouse_passthrough(window: &WebviewWindow, controller: &OverlayHitController) {
     use objc2_app_kit::NSWindow;
 
     let desired = {
         let mut st = controller.state.lock();
         let ignores = compute_should_ignore_mouse(&st);
-        if !force && ignores == st.ignores_mouse {
+        if ignores == st.ignores_mouse {
             return;
         }
         st.ignores_mouse = ignores;
@@ -245,7 +244,7 @@ pub fn configure_non_activating_overlay(window: &WebviewWindow) {
                         controller.notify.notified().await;
                         continue;
                     }
-                    sync_mouse_passthrough(&win, &controller, false);
+                    sync_mouse_passthrough(&win, &controller);
                     tokio::time::sleep(Duration::from_millis(16)).await;
                 }
             });
@@ -278,7 +277,7 @@ pub fn set_overlay_card_rect(
                 height,
             });
         }
-        sync_mouse_passthrough(window, controller, false);
+        sync_mouse_passthrough(window, controller);
     }
     #[cfg(not(target_os = "macos"))]
     {

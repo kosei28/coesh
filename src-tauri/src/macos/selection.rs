@@ -12,6 +12,13 @@ impl SurroundingContext {
     pub fn is_empty(&self) -> bool {
         self.before.trim().is_empty() && self.after.trim().is_empty()
     }
+
+    pub fn non_empty_parts(&self) -> (Option<String>, Option<String>) {
+        (
+            (!self.before.trim().is_empty()).then(|| self.before.clone()),
+            (!self.after.trim().is_empty()).then(|| self.after.clone()),
+        )
+    }
 }
 
 /// Detect currently selected text in the active macOS input field.
@@ -23,10 +30,10 @@ impl SurroundingContext {
 pub fn get_selected_text(input_cfg: &InputConfig) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        if let Some(ax_text) = imp::get_selected_text_via_ax() {
-            if !ax_text.trim().is_empty() {
-                return Some(ax_text);
-            }
+        if let Some(ax_text) = imp::get_selected_text_via_ax()
+            && !ax_text.trim().is_empty()
+        {
+            return Some(ax_text);
         }
         if input_cfg.clipboard_fallback_for_selection {
             return imp::get_selected_text_via_clipboard();
@@ -169,14 +176,12 @@ mod imp {
             buffer_size: CFIndex,
             encoding: u32,
         ) -> bool;
-        fn CFRelease(cf: CFTypeRef);
     }
 
-    fn make_cf_string(s: &str) -> CFStringRef {
-        let cstr = std::ffi::CString::new(s).unwrap();
-        unsafe {
-            CFStringCreateWithCString(std::ptr::null(), cstr.as_ptr(), K_CF_STRING_ENCODING_UTF8)
-        }
+    use crate::macos::CFRelease;
+
+    fn make_cf_string(s: &std::ffi::CStr) -> CFStringRef {
+        unsafe { CFStringCreateWithCString(std::ptr::null(), s.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
     }
 
     fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
@@ -214,7 +219,7 @@ mod imp {
                 return None;
             }
 
-            let attr_focused = make_cf_string("AXFocusedUIElement");
+            let attr_focused = make_cf_string(c"AXFocusedUIElement");
             let mut focused_ref: CFTypeRef = std::ptr::null();
             let err = AXUIElementCopyAttributeValue(system_wide, attr_focused, &mut focused_ref);
             CFRelease(attr_focused);
@@ -227,7 +232,7 @@ mod imp {
         }
     }
 
-    unsafe fn copy_string_attr(el: AXUIElementRef, name: &str) -> Option<String> {
+    unsafe fn copy_string_attr(el: AXUIElementRef, name: &std::ffi::CStr) -> Option<String> {
         unsafe {
             let attr = make_cf_string(name);
             let mut value_ref: CFTypeRef = std::ptr::null();
@@ -244,15 +249,15 @@ mod imp {
 
     unsafe fn is_secure_field(el: AXUIElementRef) -> bool {
         unsafe {
-            if let Some(role) = copy_string_attr(el, "AXRole") {
-                if role == "AXSecureTextField" {
-                    return true;
-                }
+            if let Some(role) = copy_string_attr(el, c"AXRole")
+                && role == "AXSecureTextField"
+            {
+                return true;
             }
-            if let Some(subrole) = copy_string_attr(el, "AXSubrole") {
-                if subrole == "AXSecureTextField" {
-                    return true;
-                }
+            if let Some(subrole) = copy_string_attr(el, c"AXSubrole")
+                && subrole == "AXSecureTextField"
+            {
+                return true;
             }
             false
         }
@@ -264,7 +269,7 @@ mod imp {
             let result = if is_secure_field(focused) {
                 None
             } else {
-                copy_string_attr(focused, "AXSelectedText")
+                copy_string_attr(focused, c"AXSelectedText")
             };
             CFRelease(focused as CFTypeRef);
             result
@@ -282,9 +287,9 @@ mod imp {
                 return None;
             }
 
-            let full_text = copy_string_attr(focused, "AXValue");
+            let full_text = copy_string_attr(focused, c"AXValue");
 
-            let attr_range = make_cf_string("AXSelectedTextRange");
+            let attr_range = make_cf_string(c"AXSelectedTextRange");
             let mut range_ref: CFTypeRef = std::ptr::null();
             let err_range = AXUIElementCopyAttributeValue(focused, attr_range, &mut range_ref);
             CFRelease(attr_range);
@@ -342,10 +347,10 @@ mod imp {
         }
 
         // Always restore previous clipboard if we changed it
-        if get_pasteboard_change_count() != before_count {
-            if let Some(prev) = prev_text {
-                let _ = write_pasteboard_string(&prev);
-            }
+        if get_pasteboard_change_count() != before_count
+            && let Some(prev) = prev_text
+        {
+            write_pasteboard_string(&prev);
         }
 
         copied.filter(|s| !s.trim().is_empty())
@@ -377,5 +382,21 @@ mod tests {
 
         // Entire text selected -> no surrounding context
         assert!(slice_surrounding_utf16("こんにちは", 0, 5, 100, 100).is_none());
+
+        // Out-of-bounds UTF-16 offset clamps safely without panicking
+        let oob = slice_surrounding_utf16("abc", 999, 50, 10, 10).expect("oob clamps to end");
+        assert_eq!(oob.before, "abc");
+        assert_eq!(oob.after, "");
+
+        // Mid-surrogate offset lands safely on UTF-8 boundary without panicking
+        let mid_surrogate = slice_surrounding_utf16("a😀b", 2, 0, 10, 10).expect("mid surrogate");
+        assert_eq!(mid_surrogate.before, "a😀");
+        assert_eq!(mid_surrogate.after, "b");
+
+        let parts = SurroundingContext {
+            before: "   ".to_string(),
+            after: "後文".to_string(),
+        };
+        assert_eq!(parts.non_empty_parts(), (None, Some("後文".to_string())));
     }
 }

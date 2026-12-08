@@ -7,6 +7,12 @@ pub struct PermissionStatus {
     pub microphone: bool,
 }
 
+impl PermissionStatus {
+    pub fn all_granted(&self) -> bool {
+        self.accessibility && self.input_monitoring && self.microphone
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use block2::RcBlock;
@@ -33,10 +39,11 @@ mod imp {
             key_callbacks: *const c_void,
             value_callbacks: *const c_void,
         ) -> CFDictionaryRef;
-        fn CFRelease(cf: *const c_void);
         fn CGPreflightListenEventAccess() -> bool;
         fn CGRequestListenEventAccess() -> bool;
     }
+
+    use crate::macos::CFRelease;
 
     pub fn is_accessibility_trusted() -> bool {
         unsafe { AXIsProcessTrusted() }
@@ -44,7 +51,7 @@ mod imp {
 
     pub fn request_accessibility_prompt() -> bool {
         unsafe {
-            let keys = [kAXTrustedCheckOptionPrompt as *const c_void];
+            let keys = [kAXTrustedCheckOptionPrompt];
             let values = [kCFBooleanTrue];
             let dict = CFDictionaryCreate(
                 std::ptr::null(),

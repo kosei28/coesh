@@ -43,21 +43,21 @@ pub async fn insert_text_into_active_field(text: &str, cfg: &InputConfig) -> any
 }
 
 #[cfg(target_os = "macos")]
-pub fn get_pasteboard_change_count() -> isize {
+pub(super) fn get_pasteboard_change_count() -> isize {
     use objc2_app_kit::NSPasteboard;
     let pb = NSPasteboard::generalPasteboard();
     pb.changeCount()
 }
 
 #[cfg(target_os = "macos")]
-pub fn read_pasteboard_string() -> Option<String> {
+pub(super) fn read_pasteboard_string() -> Option<String> {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     let pb = NSPasteboard::generalPasteboard();
     unsafe { pb.stringForType(NSPasteboardTypeString) }.map(|s| s.to_string())
 }
 
 #[cfg(target_os = "macos")]
-pub fn write_pasteboard_string(text: &str) {
+pub(super) fn write_pasteboard_string(text: &str) {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     use objc2_foundation::NSString;
     let pb = NSPasteboard::generalPasteboard();
@@ -69,7 +69,7 @@ pub fn write_pasteboard_string(text: &str) {
 }
 
 #[cfg(target_os = "macos")]
-pub fn send_cmd_key(keycode: u16) -> anyhow::Result<()> {
+pub(super) fn send_cmd_key(keycode: u16) -> anyhow::Result<()> {
     use std::ffi::c_void;
 
     type CGEventSourceRef = *mut c_void;
@@ -88,8 +88,9 @@ pub fn send_cmd_key(keycode: u16) -> anyhow::Result<()> {
         ) -> CGEventRef;
         fn CGEventSetFlags(event: CGEventRef, flags: u64);
         fn CGEventPost(tap: u32, event: CGEventRef);
-        fn CFRelease(cf: *const c_void);
     }
+
+    use crate::macos::CFRelease;
 
     unsafe {
         let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);

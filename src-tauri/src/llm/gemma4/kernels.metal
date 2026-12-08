@@ -1,14 +1,13 @@
-// Koe LLM Metal 4.0 Compute Kernels for Gemma 4 E4B (GGUF Q4_0 / Q6_K / F16).
+// Metal 4.0 compute kernels for Gemma 4 E4B (GGUF Q4_0 / Q6_K / F16).
 //
-// Apple Silicon M-series tuned architecture:
-// - Zero-copy direct-from-GGUF Q6_K embeddings & per-layer token embeddings.
+// - Zero-copy direct-from-GGUF Q6_K token and per-layer embeddings.
 // - Metal 4 mpp::tensor_ops::matmul2d for F16 per-layer model projection.
-// - 4-row/simdgroup 2-lanes/block Q4_0 GEMV with factored `-8*sum(x)` for M=1 decode (~30 tok/s).
-// - Fused `ffn_gate` + `ffn_up` GeGLU Q4_0 kernel (cuts input bandwidth & intermediate DRAM in half).
-// - Compile-time specialized (VERIF_M = 2..4) dual-row Q4_0 GEMV for lossless Prompt Lookup verify.
-// - <=16KB smem (2 TGs/core!) BK=32 hardware simdgroup_half8x8 tiled Q4_0 GEMM for fast prefill.
-// - Dedicated zero-TG-mem 1-simdgroup/query vectorized half4 GQA prefill attention + Flash-Decoding.
-// - TG-cached Q6_K LM head (5KB for M=1, <=15KB for M=2..3 single-pass -> 2+ TGs/core).
+// - 2-row/simdgroup 2-lanes/block Q4_0 GEMV with factored `-8*sum(x)` for M=1 decode.
+// - Fused `ffn_gate` + `ffn_up` GeGLU Q4_0 kernels for M=1 and VERIF_M=2..6.
+// - Compile-time specialized (VERIF_M = 2..6) dual-row Q4_0 GEMV for Prompt Lookup verify.
+// - <=16 KB smem BK=32 simdgroup_half8x8 tiled Q4_0 GEMM (16x64, 32x64, 64x64) for prefill.
+// - Zero-TG-mem 1-simdgroup/query half4 GQA prefill attention + 4-sg Flash-Decoding.
+// - TG-cached Q6_K LM head (5 KB for M=1, 3 KB block-tiled single-pass for VERIF_M=2..6).
 
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -52,6 +51,19 @@ inline float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanh(u));
 }
 
+// Unpack 4 scaled Q6_K weights (offsets l, l+32, l+64, l+96) from half `h` of a Q6_K block.
+inline float4 q6_k_half_weights(const device block_q6_K &blk, int h, int l) {
+    const device uchar *ql = blk.ql + h * 64;
+    const device uchar *qh = blk.qh + h * 32;
+    const device char  *sc = blk.scales + h * 8;
+    const int is = l >> 4;
+    const float w1 = float(sc[is + 0]) * float(int((ql[l]      & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32);
+    const float w2 = float(sc[is + 2]) * float(int((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32);
+    const float w3 = float(sc[is + 4]) * float(int((ql[l]      >> 4)   | (((qh[l] >> 4) & 3u) << 4)) - 32);
+    const float w4 = float(sc[is + 6]) * float(int((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3u) << 4)) - 32);
+    return float4(w1, w2, w3, w4);
+}
+
 // =================================================================================================
 // 1. Q6_K Embedding + Per-Layer Token Embedding Lookup
 // =================================================================================================
@@ -65,7 +77,7 @@ struct EmbedParams {
     float ple_tok_scale;  // sqrt(256) = 16.0
 };
 
-// Grid: (n_embd/256 + n_layer*(n_embd_ple/256), M, 1) = (52, M, 1), TG: (32, 1, 1)
+// Grid: (n_embd/256 + n_layer*(n_embd_ple/256), M, 1), TG: (32, 1, 1)
 kernel void g4_embed_q6k(device const uint       *tokens       [[buffer(0)]],
                          device const block_q6_K *tok_embd     [[buffer(1)]],
                          device const block_q6_K *ple_tok_embd [[buffer(2)]],
@@ -81,32 +93,19 @@ kernel void g4_embed_q6k(device const uint       *tokens       [[buffer(0)]],
     const uint tok = tokens[row];
     const int n_embd_blks = p.n_embd >> 8;
     const int blk_global  = int(tg.x);
+    const int l           = int(lane);
 
     if (blk_global < n_embd_blks) {
         const device block_q6_K &blk = tok_embd[size_t(tok) * n_embd_blks + blk_global];
         const float d = float(blk.d) * p.embd_scale;
         const int base = row * p.n_embd + (blk_global << 8);
         for (int h = 0; h < 2; ++h) {
-            const device uchar *ql = blk.ql + h * 64;
-            const device uchar *qh = blk.qh + h * 32;
-            const device char  *sc = blk.scales + h * 8;
-            const int l  = int(lane);
-            const int is = l >> 4;
-            const int q1 = int((ql[l]      & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
-            const int q2 = int((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
-            const int q3 = int((ql[l]      >> 4)   | (((qh[l] >> 4) & 3u) << 4)) - 32;
-            const int q4 = int((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3u) << 4)) - 32;
-
-            const float v1 = d * float(sc[is + 0]) * float(q1);
-            const float v2 = d * float(sc[is + 2]) * float(q2);
-            const float v3 = d * float(sc[is + 4]) * float(q3);
-            const float v4 = d * float(sc[is + 6]) * float(q4);
-
+            const float4 v = d * q6_k_half_weights(blk, h, l);
             const int off = base + h * 128 + l;
-            x_out[off +  0] = v1; x_f16_out[off +  0] = half(v1);
-            x_out[off + 32] = v2; x_f16_out[off + 32] = half(v2);
-            x_out[off + 64] = v3; x_f16_out[off + 64] = half(v3);
-            x_out[off + 96] = v4; x_f16_out[off + 96] = half(v4);
+            x_out[off +  0] = v.x; x_f16_out[off +  0] = half(v.x);
+            x_out[off + 32] = v.y; x_f16_out[off + 32] = half(v.y);
+            x_out[off + 64] = v.z; x_f16_out[off + 64] = half(v.z);
+            x_out[off + 96] = v.w; x_f16_out[off + 96] = half(v.w);
         }
     } else {
         const int ple_blk = blk_global - n_embd_blks;
@@ -116,21 +115,12 @@ kernel void g4_embed_q6k(device const uint       *tokens       [[buffer(0)]],
         const float d = float(blk.d) * p.ple_tok_scale;
         const int base = row * (p.n_layer * p.n_embd_ple) + (ple_blk << 8);
         for (int h = 0; h < 2; ++h) {
-            const device uchar *ql = blk.ql + h * 64;
-            const device uchar *qh = blk.qh + h * 32;
-            const device char  *sc = blk.scales + h * 8;
-            const int l  = int(lane);
-            const int is = l >> 4;
-            const int q1 = int((ql[l]      & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
-            const int q2 = int((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
-            const int q3 = int((ql[l]      >> 4)   | (((qh[l] >> 4) & 3u) << 4)) - 32;
-            const int q4 = int((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3u) << 4)) - 32;
-
+            const float4 v = d * q6_k_half_weights(blk, h, l);
             const int off = base + h * 128 + l;
-            ple_tok_out[off +  0] = half(d * float(sc[is + 0]) * float(q1));
-            ple_tok_out[off + 32] = half(d * float(sc[is + 2]) * float(q2));
-            ple_tok_out[off + 64] = half(d * float(sc[is + 4]) * float(q3));
-            ple_tok_out[off + 96] = half(d * float(sc[is + 6]) * float(q4));
+            ple_tok_out[off +  0] = half(v.x);
+            ple_tok_out[off + 32] = half(v.y);
+            ple_tok_out[off + 64] = half(v.z);
+            ple_tok_out[off + 96] = half(v.w);
         }
     }
 }
@@ -146,7 +136,7 @@ struct F16GemmParams {
     float scale;
 };
 
-// Metal 4 mpp::tensor_ops::matmul2d for F16 X[M, K] * W[N, K]^T -> float Y[M, N] (any M >= 2)
+// Metal 4 mpp::tensor_ops::matmul2d for F16 X[M, K] * W[N, K]^T -> float Y[M, N] (M >= 2)
 kernel void g4_f16_gemm_32x64(device const half      *X [[buffer(0)]],
                               device const half      *W [[buffer(1)]],
                               device float           *Y [[buffer(2)]],
@@ -262,7 +252,7 @@ kernel void g4_ple_combine(device const float        *ple_proj  [[buffer(0)]],
 }
 
 // =================================================================================================
-// 3. RMSNorm, Fused Post-Norm + Residual, and Raw FP32->FP16 Cast
+// 3. RMSNorm, Fused Post-Norm + Residual, and FP32->FP16 Cast
 // =================================================================================================
 
 struct NormParams {
@@ -362,7 +352,7 @@ kernel void g4_cast_f32_to_f16(device const float *src [[buffer(0)]],
 }
 
 // =================================================================================================
-// 4. High-Bandwidth Q4_0 GEMV (4-row/sg M=1, Fused GeGLU, Specialized VERIF_M) + <=16KB Tiled GEMM
+// 4. Q4_0 GEMV (M=1, Fused GeGLU, Specialized VERIF_M=2..6) + <=16 KB Tiled GEMM
 // =================================================================================================
 
 struct Q4GemmParams {
@@ -370,6 +360,11 @@ struct Q4GemmParams {
     int N;
     int K;
     int pad;
+};
+
+struct Q4HalfUnpacked {
+    float  d;
+    float4 wlo0, wlo1, whi0, whi1;
 };
 
 inline void store_epilogue(device void       *out,
@@ -386,31 +381,40 @@ inline void store_epilogue(device void       *out,
     }
 }
 
-// Unpack half of a Q4_0 block (4 ushorts = 8 lo + 8 hi nibbles, WITHOUT subtracting 8!)
-// Caller passes precomputed `xsum = -8 * sum(x)` for zero per-nibble subtraction!
+// Unpack half of a Q4_0 block (8 lo + 8 hi nibbles, without subtracting 8; caller factors `-8*sum(x)`).
+inline Q4HalfUnpacked q4_0_unpack_half(const device block_q4_0 &blk, int half_idx) {
+    device const ushort *qs16 = (device const ushort *)blk.qs + half_idx * 4;
+    const ushort q0 = qs16[0];
+    const ushort q1 = qs16[1];
+    const ushort q2 = qs16[2];
+    const ushort q3 = qs16[3];
+    Q4HalfUnpacked u;
+    u.d    = float(blk.d);
+    u.wlo0 = float4( q0        & 0xFu, (q0 >>  8) & 0xFu,  q1        & 0xFu, (q1 >>  8) & 0xFu);
+    u.wlo1 = float4( q2        & 0xFu, (q2 >>  8) & 0xFu,  q3        & 0xFu, (q3 >>  8) & 0xFu);
+    u.whi0 = float4((q0 >>  4) & 0xFu,  q0 >> 12,         (q1 >>  4) & 0xFu,  q1 >> 12        );
+    u.whi1 = float4((q2 >>  4) & 0xFu,  q2 >> 12,         (q3 >>  4) & 0xFu,  q3 >> 12        );
+    return u;
+}
+
+inline float q4_0_half_dot_unpacked(Q4HalfUnpacked w,
+                                    float4 xlo0, float4 xlo1,
+                                    float4 xhi0, float4 xhi1,
+                                    float xsum)
+{
+    return w.d * (dot(w.wlo0, xlo0) + dot(w.wlo1, xlo1) + dot(w.whi0, xhi0) + dot(w.whi1, xhi1) + xsum);
+}
+
 inline float q4_0_half_dot_u(const device block_q4_0 &blk,
                              int half_idx,
                              float4 xlo0, float4 xlo1,
                              float4 xhi0, float4 xhi1,
                              float xsum)
 {
-    device const ushort *qs16 = (device const ushort *)blk.qs + half_idx * 4;
-    const ushort q0 = qs16[0];
-    const ushort q1 = qs16[1];
-    const ushort q2 = qs16[2];
-    const ushort q3 = qs16[3];
-
-    const float4 wlo0 = float4( q0        & 0xFu, (q0 >>  8) & 0xFu,  q1        & 0xFu, (q1 >>  8) & 0xFu);
-    const float4 wlo1 = float4( q2        & 0xFu, (q2 >>  8) & 0xFu,  q3        & 0xFu, (q3 >>  8) & 0xFu);
-    const float4 whi0 = float4((q0 >>  4) & 0xFu,  q0 >> 12,         (q1 >>  4) & 0xFu,  q1 >> 12        );
-    const float4 whi1 = float4((q2 >>  4) & 0xFu,  q2 >> 12,         (q3 >>  4) & 0xFu,  q3 >> 12        );
-
-    const float s = dot(wlo0, xlo0) + dot(wlo1, xlo1) + dot(whi0, xhi0) + dot(whi1, xhi1) + xsum;
-    return float(blk.d) * s;
+    return q4_0_half_dot_unpacked(q4_0_unpack_half(blk, half_idx), xlo0, xlo1, xhi0, xhi1, xsum);
 }
 
-// 2-Row/Simdgroup 2-Lanes/Block Q4_0 GEMV for M = 1 decode (optimal register pressure & occupancy!).
-// 2 simdgroups (64 threads) = 4 rows per TG -> 2x TG count + minimal register footprint!
+// 2-row/simdgroup 2-lanes/block Q4_0 GEMV for M = 1 decode.
 // Grid: ((N + 3) / 4, 1, 1), TG: (64, 1, 1).
 kernel void g4_q4_0_gemv_1(device const half       *X   [[buffer(0)]],
                            device const block_q4_0 *W   [[buffer(1)]],
@@ -477,10 +481,8 @@ kernel void g4_q4_0_gemv_1(device const half       *X   [[buffer(0)]],
     }
 }
 
-// FUSED FFN Gate + Up GeGLU Q4_0 GEMV for M = 1!
-// Reads X ONCE for both W_gate and W_up (2 rows/sg x 2 matrices = 4 weight rows/sg), writes
-// `gelu_tanh(gate) * up` directly with ZERO intermediate `ff_up_buf` traffic!
-// Grid: ((N + 3) / 4, 1, 1), TG: (64, 1, 1) (2 simdgroups x 2 output elems = 4 outputs/TG).
+// Fused FFN Gate + Up GeGLU Q4_0 GEMV for M = 1.
+// Grid: ((N + 3) / 4, 1, 1), TG: (64, 1, 1).
 kernel void g4_q4_0_geglu_1(device const half       *X      [[buffer(0)]],
                             device const block_q4_0 *W_gate [[buffer(1)]],
                             device const block_q4_0 *W_up   [[buffer(2)]],
@@ -498,7 +500,7 @@ kernel void g4_q4_0_geglu_1(device const half       *X      [[buffer(0)]],
     device const block_q4_0 *wu0 = W_up   + size_t(n0) * n_blks;
     device const block_q4_0 *wu1 = wu0 + n_blks;
 
-    const int b_lane = int(lane >> 1); // 0..15
+    const int b_lane = int(lane >> 1);
     const int h_idx  = int(lane & 1u);
     const int k_off  = h_idx * 8;
 
@@ -526,9 +528,8 @@ kernel void g4_q4_0_geglu_1(device const half       *X      [[buffer(0)]],
     }
 }
 
-// Compile-time specialized (VERIF_M_ in 2..4) Dual-Row 2-Lanes/Block Q4_0 GEMV for Prompt Lookup Verify!
-// Zero runtime branches, 2 output rows per simdgroup (cuts X traffic in half!), zero TG memory/barriers!
-// Grid: ((N + 3) / 4, 1, 1), TG: (64, 1, 1) (2 simdgroups x 2 rows = 4 output rows/TG).
+// Compile-time specialized (VERIF_M_ in 2..6) dual-row 2-lanes/block Q4_0 GEMV for Prompt Lookup verify.
+// Grid: ((N + 3) / 4, 1, 1), TG: (64, 1, 1).
 kernel void g4_q4_0_gemv_m(device const half       *X   [[buffer(0)]],
                            device const block_q4_0 *W   [[buffer(1)]],
                            device const half       *aux [[buffer(2)]],
@@ -554,24 +555,8 @@ kernel void g4_q4_0_gemv_m(device const half       *X   [[buffer(0)]],
         const int k_off  = h_idx * 8;
 
         for (int b = b_lane; b < n_blks; b += 16) {
-            const device block_q4_0 &blk0 = w0[b];
-            const device block_q4_0 &blk1 = w1[b];
-            const float d0 = float(blk0.d);
-            const float d1 = float(blk1.d);
-            device const ushort *q0p = (device const ushort *)blk0.qs + h_idx * 4;
-            device const ushort *q1p = (device const ushort *)blk1.qs + h_idx * 4;
-
-            const ushort r0_0 = q0p[0], r0_1 = q0p[1], r0_2 = q0p[2], r0_3 = q0p[3];
-            const float4 w0lo0 = float4( r0_0 & 0xFu, (r0_0 >> 8) & 0xFu,  r0_1 & 0xFu, (r0_1 >> 8) & 0xFu);
-            const float4 w0lo1 = float4( r0_2 & 0xFu, (r0_2 >> 8) & 0xFu,  r0_3 & 0xFu, (r0_3 >> 8) & 0xFu);
-            const float4 w0hi0 = float4((r0_0 >> 4) & 0xFu, r0_0 >> 12,   (r0_1 >> 4) & 0xFu, r0_1 >> 12);
-            const float4 w0hi1 = float4((r0_2 >> 4) & 0xFu, r0_2 >> 12,   (r0_3 >> 4) & 0xFu, r0_3 >> 12);
-
-            const ushort r1_0 = q1p[0], r1_1 = q1p[1], r1_2 = q1p[2], r1_3 = q1p[3];
-            const float4 w1lo0 = float4( r1_0 & 0xFu, (r1_0 >> 8) & 0xFu,  r1_1 & 0xFu, (r1_1 >> 8) & 0xFu);
-            const float4 w1lo1 = float4( r1_2 & 0xFu, (r1_2 >> 8) & 0xFu,  r1_3 & 0xFu, (r1_3 >> 8) & 0xFu);
-            const float4 w1hi0 = float4((r1_0 >> 4) & 0xFu, r1_0 >> 12,   (r1_1 >> 4) & 0xFu, r1_1 >> 12);
-            const float4 w1hi1 = float4((r1_2 >> 4) & 0xFu, r1_2 >> 12,   (r1_3 >> 4) & 0xFu, r1_3 >> 12);
+            const Q4HalfUnpacked u0 = q4_0_unpack_half(w0[b], h_idx);
+            const Q4HalfUnpacked u1 = q4_0_unpack_half(w1[b], h_idx);
 
             const size_t xoff = size_t((b << 5) + k_off);
             _Pragma("unroll")
@@ -584,8 +569,8 @@ kernel void g4_q4_0_gemv_m(device const half       *X   [[buffer(0)]],
                 const float4 xall = xlo0 + xlo1 + xhi0 + xhi1;
                 const float  xsum = -8.0f * (xall.x + xall.y + xall.z + xall.w);
 
-                a0[m] = fma(d0, dot(w0lo0, xlo0) + dot(w0lo1, xlo1) + dot(w0hi0, xhi0) + dot(w0hi1, xhi1) + xsum, a0[m]);
-                a1[m] = fma(d1, dot(w1lo0, xlo0) + dot(w1lo1, xlo1) + dot(w1hi0, xhi0) + dot(w1hi1, xhi1) + xsum, a1[m]);
+                a0[m] += q4_0_half_dot_unpacked(u0, xlo0, xlo1, xhi0, xhi1, xsum);
+                a1[m] += q4_0_half_dot_unpacked(u1, xlo0, xlo1, xhi0, xhi1, xsum);
             }
         }
     } else {
@@ -629,8 +614,8 @@ kernel void g4_q4_0_gemv_m(device const half       *X   [[buffer(0)]],
     }
 }
 
-// FUSED FFN Gate + Up GeGLU Q4_0 GEMV for M = 2..4 (specialized VERIF_M_)!
-// Grid: ((N + 1) / 2, 1, 1), TG: (64, 1, 1) (2 simdgroups = 2 output cols/TG, reading X once!).
+// Fused FFN Gate + Up GeGLU Q4_0 GEMV for VERIF_M_ in 2..6.
+// Grid: ((N + 1) / 2, 1, 1), TG: (64, 1, 1).
 kernel void g4_q4_0_geglu_m(device const half       *X      [[buffer(0)]],
                             device const block_q4_0 *W_gate [[buffer(1)]],
                             device const block_q4_0 *W_up   [[buffer(2)]],
@@ -655,24 +640,8 @@ kernel void g4_q4_0_geglu_m(device const half       *X      [[buffer(0)]],
     float u[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (int b = b_lane; b < n_blks; b += 16) {
-        const device block_q4_0 &blkg = wg[b];
-        const device block_q4_0 &blku = wu[b];
-        const float dg = float(blkg.d);
-        const float du = float(blku.d);
-        device const ushort *qgp = (device const ushort *)blkg.qs + h_idx * 4;
-        device const ushort *qup = (device const ushort *)blku.qs + h_idx * 4;
-
-        const ushort g0 = qgp[0], g1 = qgp[1], g2 = qgp[2], g3 = qgp[3];
-        const float4 wglo0 = float4( g0 & 0xFu, (g0 >> 8) & 0xFu,  g1 & 0xFu, (g1 >> 8) & 0xFu);
-        const float4 wglo1 = float4( g2 & 0xFu, (g2 >> 8) & 0xFu,  g3 & 0xFu, (g3 >> 8) & 0xFu);
-        const float4 wghi0 = float4((g0 >> 4) & 0xFu, g0 >> 12,   (g1 >> 4) & 0xFu, g1 >> 12);
-        const float4 wghi1 = float4((g2 >> 4) & 0xFu, g2 >> 12,   (g3 >> 4) & 0xFu, g3 >> 12);
-
-        const ushort u0 = qup[0], u1 = qup[1], u2 = qup[2], u3 = qup[3];
-        const float4 wulo0 = float4( u0 & 0xFu, (u0 >> 8) & 0xFu,  u1 & 0xFu, (u1 >> 8) & 0xFu);
-        const float4 wulo1 = float4( u2 & 0xFu, (u2 >> 8) & 0xFu,  u3 & 0xFu, (u3 >> 8) & 0xFu);
-        const float4 wuhi0 = float4((u0 >> 4) & 0xFu, u0 >> 12,   (u1 >> 4) & 0xFu, u1 >> 12);
-        const float4 wuhi1 = float4((u2 >> 4) & 0xFu, u2 >> 12,   (u3 >> 4) & 0xFu, u3 >> 12);
+        const Q4HalfUnpacked ug = q4_0_unpack_half(wg[b], h_idx);
+        const Q4HalfUnpacked uu = q4_0_unpack_half(wu[b], h_idx);
 
         const size_t xoff = size_t((b << 5) + k_off);
         _Pragma("unroll")
@@ -685,8 +654,8 @@ kernel void g4_q4_0_geglu_m(device const half       *X      [[buffer(0)]],
             const float4 xall = xlo0 + xlo1 + xhi0 + xhi1;
             const float  xsum = -8.0f * (xall.x + xall.y + xall.z + xall.w);
 
-            g[m] = fma(dg, dot(wglo0, xlo0) + dot(wglo1, xlo1) + dot(wghi0, xhi0) + dot(wghi1, xhi1) + xsum, g[m]);
-            u[m] = fma(du, dot(wulo0, xlo0) + dot(wulo1, xlo1) + dot(wuhi0, xhi0) + dot(wuhi1, xhi1) + xsum, u[m]);
+            g[m] += q4_0_half_dot_unpacked(ug, xlo0, xlo1, xhi0, xhi1, xsum);
+            u[m] += q4_0_half_dot_unpacked(uu, xlo0, xlo1, xhi0, xhi1, xsum);
         }
     }
 
@@ -701,7 +670,40 @@ kernel void g4_q4_0_geglu_m(device const half       *X      [[buffer(0)]],
     }
 }
 
-// Low-padding Q4_0 Prefill GEMM for M = 5..24: BM = 16, BN = 64, BK = 32, 4 simdgroups (5.8 KB smem -> 4+ TGs/core!).
+// Dequantize a slice `[j0 .. j0 + count)` of a Q4_0 block into column `b_row` of B[32][72].
+template <int COUNT>
+inline void q4_0_load_b_tile(device const block_q4_0 *W,
+                             int n_blks, int b,
+                             int gn, int N,
+                             int b_row, int j0,
+                             threadgroup half (&B)[32][72])
+{
+    if (gn < N) {
+        const device block_q4_0 &blk = W[size_t(gn) * n_blks + b];
+        const half d = blk.d;
+        device const ushort *qs16 = (device const ushort *)blk.qs;
+        _Pragma("unroll")
+        for (int j = j0; j < j0 + COUNT; ++j) {
+            const ushort q = qs16[j];
+            const int k = j * 2;
+            B[k     ][b_row] = d * half(int( q        & 0xFu) - 8);
+            B[k +  1][b_row] = d * half(int((q >>  8) & 0xFu) - 8);
+            B[k + 16][b_row] = d * half(int((q >>  4) & 0xFu) - 8);
+            B[k + 17][b_row] = d * half(int( q >> 12        ) - 8);
+        }
+    } else {
+        _Pragma("unroll")
+        for (int j = j0; j < j0 + COUNT; ++j) {
+            const int k = j * 2;
+            B[k     ][b_row] = half(0.0h);
+            B[k +  1][b_row] = half(0.0h);
+            B[k + 16][b_row] = half(0.0h);
+            B[k + 17][b_row] = half(0.0h);
+        }
+    }
+}
+
+// Low-padding Q4_0 Prefill GEMM for M = 7..24: BM = 16, BN = 64, BK = 32, 4 simdgroups (5.8 KB smem).
 kernel void g4_q4_0_gemm_16x64(device const half       *X   [[buffer(0)]],
                                device const block_q4_0 *W   [[buffer(1)]],
                                device const half       *aux [[buffer(2)]],
@@ -752,32 +754,7 @@ kernel void g4_q4_0_gemm_16x64(device const half       *X   [[buffer(0)]],
             smem.ab.A[a_row][a_col0 + 3] = half(0.0h);
         }
 
-        const int gn = n0 + b_row;
-        const int j0 = b_half * 4;
-        if (gn < p.N) {
-            const device block_q4_0 &blk = W[size_t(gn) * n_blks + b];
-            const half d = blk.d;
-            device const ushort *qs16 = (device const ushort *)blk.qs;
-            _Pragma("unroll")
-            for (int j = j0; j < j0 + 4; ++j) {
-                const ushort q = qs16[j];
-                const int k = j * 2;
-                smem.ab.B[k     ][b_row] = d * half(int( q        & 0xFu) - 8);
-                smem.ab.B[k +  1][b_row] = d * half(int((q >>  8) & 0xFu) - 8);
-                smem.ab.B[k + 16][b_row] = d * half(int((q >>  4) & 0xFu) - 8);
-                smem.ab.B[k + 17][b_row] = d * half(int( q >> 12        ) - 8);
-            }
-        } else {
-            _Pragma("unroll")
-            for (int j = j0; j < j0 + 4; ++j) {
-                const int k = j * 2;
-                smem.ab.B[k     ][b_row] = half(0.0h);
-                smem.ab.B[k +  1][b_row] = half(0.0h);
-                smem.ab.B[k + 16][b_row] = half(0.0h);
-                smem.ab.B[k + 17][b_row] = half(0.0h);
-            }
-        }
-
+        q4_0_load_b_tile<4>(W, n_blks, b, n0 + b_row, p.N, b_row, b_half * 4, smem.ab.B);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         _Pragma("unroll")
@@ -813,7 +790,7 @@ kernel void g4_q4_0_gemm_16x64(device const half       *X   [[buffer(0)]],
     }
 }
 
-// Medium Q4_0 Prefill GEMM for M = 25..48: BM = 32, BN = 64, BK = 32, 4 simdgroups (8 KB smem -> 4 TGs/core!).
+// Medium Q4_0 Prefill GEMM for M = 25..48: BM = 32, BN = 64, BK = 32, 4 simdgroups (8 KB smem).
 kernel void g4_q4_0_gemm_32x64(device const half       *X   [[buffer(0)]],
                                device const block_q4_0 *W   [[buffer(1)]],
                                device const half       *aux [[buffer(2)]],
@@ -864,32 +841,7 @@ kernel void g4_q4_0_gemm_32x64(device const half       *X   [[buffer(0)]],
             for (int u = 0; u < 8; ++u) smem.ab.A[a_row][a_col0 + u] = half(0.0h);
         }
 
-        const int gn = n0 + b_row;
-        const int j0 = b_half * 4;
-        if (gn < p.N) {
-            const device block_q4_0 &blk = W[size_t(gn) * n_blks + b];
-            const half d = blk.d;
-            device const ushort *qs16 = (device const ushort *)blk.qs;
-            _Pragma("unroll")
-            for (int j = j0; j < j0 + 4; ++j) {
-                const ushort q = qs16[j];
-                const int k = j * 2;
-                smem.ab.B[k     ][b_row] = d * half(int( q        & 0xFu) - 8);
-                smem.ab.B[k +  1][b_row] = d * half(int((q >>  8) & 0xFu) - 8);
-                smem.ab.B[k + 16][b_row] = d * half(int((q >>  4) & 0xFu) - 8);
-                smem.ab.B[k + 17][b_row] = d * half(int( q >> 12        ) - 8);
-            }
-        } else {
-            _Pragma("unroll")
-            for (int j = j0; j < j0 + 4; ++j) {
-                const int k = j * 2;
-                smem.ab.B[k     ][b_row] = half(0.0h);
-                smem.ab.B[k +  1][b_row] = half(0.0h);
-                smem.ab.B[k + 16][b_row] = half(0.0h);
-                smem.ab.B[k + 17][b_row] = half(0.0h);
-            }
-        }
-
+        q4_0_load_b_tile<4>(W, n_blks, b, n0 + b_row, p.N, b_row, b_half * 4, smem.ab.B);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         _Pragma("unroll")
@@ -927,8 +879,7 @@ kernel void g4_q4_0_gemm_32x64(device const half       *X   [[buffer(0)]],
     }
 }
 
-// High-intensity Q4_0 Prefill GEMM for M > 48: BM = 64, BN = 64, BK = 32, 8 simdgroups (256 threads).
-// Union-aliased smem = EXACTLY 16 KB -> 2 TGs resident per Apple M2 GPU core!
+// High-intensity Q4_0 Prefill GEMM for M > 48: BM = 64, BN = 64, BK = 32, 8 simdgroups (16 KB smem).
 kernel void g4_q4_0_gemm_64x64(device const half       *X   [[buffer(0)]],
                                device const block_q4_0 *W   [[buffer(1)]],
                                device const half       *aux [[buffer(2)]],
@@ -980,32 +931,7 @@ kernel void g4_q4_0_gemm_64x64(device const half       *X   [[buffer(0)]],
             for (int u = 0; u < 8; ++u) smem.ab.A[a_row][a_col0 + u] = half(0.0h);
         }
 
-        const int gn = n0 + b_row;
-        const int j0 = b_q * 2;
-        if (gn < p.N) {
-            const device block_q4_0 &blk = W[size_t(gn) * n_blks + b];
-            const half d = blk.d;
-            device const ushort *qs16 = (device const ushort *)blk.qs;
-            _Pragma("unroll")
-            for (int j = j0; j < j0 + 2; ++j) {
-                const ushort q = qs16[j];
-                const int k = j * 2;
-                smem.ab.B[k     ][b_row] = d * half(int( q        & 0xFu) - 8);
-                smem.ab.B[k +  1][b_row] = d * half(int((q >>  8) & 0xFu) - 8);
-                smem.ab.B[k + 16][b_row] = d * half(int((q >>  4) & 0xFu) - 8);
-                smem.ab.B[k + 17][b_row] = d * half(int( q >> 12        ) - 8);
-            }
-        } else {
-            _Pragma("unroll")
-            for (int j = j0; j < j0 + 2; ++j) {
-                const int k = j * 2;
-                smem.ab.B[k     ][b_row] = half(0.0h);
-                smem.ab.B[k +  1][b_row] = half(0.0h);
-                smem.ab.B[k + 16][b_row] = half(0.0h);
-                smem.ab.B[k + 17][b_row] = half(0.0h);
-            }
-        }
-
+        q4_0_load_b_tile<2>(W, n_blks, b, n0 + b_row, p.N, b_row, b_q * 2, smem.ab.B);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         _Pragma("unroll")
@@ -1115,7 +1041,7 @@ kernel void g4_head_norm_rope_store(device const half       *src      [[buffer(0
 }
 
 // =================================================================================================
-// 6. GQA Causal / SWA-512 Attention (scale = 1.0): Decode (4-sg split) & Prefill (Zero-TG-Mem half4)
+// 6. GQA Causal / SWA-512 Attention (scale = 1.0): Decode (4-sg) & Prefill (Zero-TG-Mem half4)
 // =================================================================================================
 
 struct AttnParams {
@@ -1129,7 +1055,7 @@ struct AttnParams {
     int pad;
 };
 
-// Flash-Decoding for small M (1..15): 4 simdgroups cooperate across KV time steps.
+// Flash-Decoding for M = 1..15: 4 simdgroups cooperate across KV time steps.
 kernel void g4_gqa_attention(device const half   *Q       [[buffer(0)]],
                              device const half   *K_cache [[buffer(1)]],
                              device const half   *V_cache [[buffer(2)]],
@@ -1221,9 +1147,8 @@ kernel void g4_gqa_attention(device const half   *Q       [[buffer(0)]],
     }
 }
 
-// Zero-TG-Memory Vectorized half4 GQA Prefill Attention for M >= 16!
-// 1 simdgroup (32 threads) per (q_head, row): ZERO threadgroup memory, ZERO barriers, max occupancy!
-// Grid: (n_head, (M + 3) / 4, 1), TG: (128, 1, 1) (4 simdgroups = 4 query rows per TG!).
+// Zero-TG-memory vectorized half4 GQA prefill attention for M >= 16.
+// Grid: (n_head, (M + 3) / 4, 1), TG: (128, 1, 1) (4 simdgroups = 4 query rows per TG).
 kernel void g4_gqa_attn_prefill(device const half   *Q       [[buffer(0)]],
                                 device const half   *K_cache [[buffer(1)]],
                                 device const half   *V_cache [[buffer(2)]],
@@ -1243,7 +1168,7 @@ kernel void g4_gqa_attn_prefill(device const half   *Q       [[buffer(0)]],
     const int t_end   = q_pos + 1;
 
     const int hd4 = p.hd >> 2;
-    const int per_lane4 = hd4 >> 5; // 2 for hd=256, 4 for hd=512
+    const int per_lane4 = hd4 >> 5;
     device const half4 *Q4 = (device const half4 *)(Q + (size_t(row) * p.n_head + qh) * p.hd);
 
     float4 q_reg[4];
@@ -1286,7 +1211,7 @@ kernel void g4_gqa_attn_prefill(device const half   *Q       [[buffer(0)]],
 }
 
 // =================================================================================================
-// 7. Tied Q6_K LM Head: TG-Cached Single-Row (5KB -> 6 TGs/core!) & Specialized Multi-Row (<=15KB!)
+// 7. Tied Q6_K LM Head: Single-Row (5 KB TG cache) & Block-Tiled Multi-Row (3 KB TG cache)
 // =================================================================================================
 
 struct LmHeadParams {
@@ -1297,7 +1222,6 @@ struct LmHeadParams {
     float softcap;  // 30.0
 };
 
-// Single-row Q6_K LM Head (M = 1): 5 KB TG cache -> 6 TGs/core, saturates 100 GB/s (~5.5 ms!).
 kernel void g4_lm_head_q6k_1(device const half       *H        [[buffer(0)]],
                              device const block_q6_K *W        [[buffer(1)]],
                              device ArgmaxPair       *partials [[buffer(2)]],
@@ -1317,7 +1241,6 @@ kernel void g4_lm_head_q6k_1(device const half       *H        [[buffer(0)]],
     const int v_start     = int(tg_x) * rows_per_tg;
     const int v_end       = min(v_start + rows_per_tg, p.n_vocab);
     const int l           = int(lane);
-    const int is          = l >> 4;
 
     float best_val = -INFINITY;
     int   best_idx = 0;
@@ -1332,19 +1255,12 @@ kernel void g4_lm_head_q6k_1(device const half       *H        [[buffer(0)]],
             float bs = 0.0f;
             _Pragma("unroll")
             for (int h = 0; h < 2; ++h) {
-                const device uchar *ql = blk.ql + h * 64;
-                const device uchar *qh = blk.qh + h * 32;
-                const device char  *sc = blk.scales + h * 8;
-                const float w1 = float(sc[is + 0]) * float(int((ql[l]      & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32);
-                const float w2 = float(sc[is + 2]) * float(int((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32);
-                const float w3 = float(sc[is + 4]) * float(int((ql[l]      >> 4)   | (((qh[l] >> 4) & 3u) << 4)) - 32);
-                const float w4 = float(sc[is + 6]) * float(int((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3u) << 4)) - 32);
-
+                const float4 w = q6_k_half_weights(blk, h, l);
                 const int xb = x_base + h * 128 + l;
-                bs = fma(w1, float(xtg[xb +  0]), bs);
-                bs = fma(w2, float(xtg[xb + 32]), bs);
-                bs = fma(w3, float(xtg[xb + 64]), bs);
-                bs = fma(w4, float(xtg[xb + 96]), bs);
+                bs = fma(w.x, float(xtg[xb +  0]), bs);
+                bs = fma(w.y, float(xtg[xb + 32]), bs);
+                bs = fma(w.z, float(xtg[xb + 64]), bs);
+                bs = fma(w.w, float(xtg[xb + 96]), bs);
             }
             acc = fma(d, bs, acc);
         }
@@ -1377,9 +1293,7 @@ kernel void g4_lm_head_q6k_1(device const half       *H        [[buffer(0)]],
     }
 }
 
-// Block-Tiled Multi-Row Single-Pass Q6_K LM Head for ANY VERIF_M_ in 2..=6!
-// Streams 1 Q6_K block (256 halfs) at a time into `x_blk[6][256]` = ONLY 3 KB TG memory (8 TGs/core!)
-// while reading the 550 MB Q6_K embedding table ONLY ONCE across all M rows!
+// Block-tiled multi-row single-pass Q6_K LM head for VERIF_M_ in 2..=6 (3 KB TG memory).
 kernel void g4_lm_head_q6k_multi(device const half       *H        [[buffer(0)]],
                                  device const block_q6_K *W        [[buffer(1)]],
                                  device ArgmaxPair       *partials [[buffer(2)]],
@@ -1389,19 +1303,18 @@ kernel void g4_lm_head_q6k_multi(device const half       *H        [[buffer(0)]]
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg   [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup half x_blk[6][256]; // ONLY 3 KB TG memory -> max GPU occupancy!
+    threadgroup half x_blk[6][256];
 
-    const int n_blks      = p.K >> 8; // 10
+    const int n_blks      = p.K >> 8;
     const int rows_per_tg = (p.n_vocab + p.n_parts - 1) / p.n_parts;
     const int v_start     = int(tg_x) * rows_per_tg;
     const int v_end       = min(v_start + rows_per_tg, p.n_vocab);
     const int l           = int(lane);
-    const int is          = l >> 4;
 
     float bv[6] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
     int   bi[6] = {0, 0, 0, 0, 0, 0};
 
-    // Process 16 vocab rows per outer tile (4 rows per simdgroup), streaming K in 256-elem Q6_K blocks.
+    // 16 vocab rows per outer tile (4 rows per simdgroup), streaming K in 256-elem Q6_K blocks.
     for (int v_base = v_start; v_base < v_end; v_base += 16) {
         float acc[4][6];
         _Pragma("unroll")
@@ -1429,21 +1342,14 @@ kernel void g4_lm_head_q6k_multi(device const half       *H        [[buffer(0)]]
                     float s[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
                     _Pragma("unroll")
                     for (int h = 0; h < 2; ++h) {
-                        const device uchar *ql = blk.ql + h * 64;
-                        const device uchar *qh = blk.qh + h * 32;
-                        const device char  *sc = blk.scales + h * 8;
-                        const float w1 = float(sc[is + 0]) * float(int((ql[l]      & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32);
-                        const float w2 = float(sc[is + 2]) * float(int((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32);
-                        const float w3 = float(sc[is + 4]) * float(int((ql[l]      >> 4)   | (((qh[l] >> 4) & 3u) << 4)) - 32);
-                        const float w4 = float(sc[is + 6]) * float(int((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3u) << 4)) - 32);
-
+                        const float4 w = q6_k_half_weights(blk, h, l);
                         const int xb = h * 128 + l;
                         _Pragma("unroll")
                         for (int m = 0; m < VERIF_M_; ++m) {
-                            s[m] = fma(w1, float(x_blk[m][xb]),
-                                   fma(w2, float(x_blk[m][xb + 32]),
-                                   fma(w3, float(x_blk[m][xb + 64]),
-                                   fma(w4, float(x_blk[m][xb + 96]), s[m]))));
+                            s[m] = fma(w.x, float(x_blk[m][xb]),
+                                   fma(w.y, float(x_blk[m][xb + 32]),
+                                   fma(w.z, float(x_blk[m][xb + 64]),
+                                   fma(w.w, float(x_blk[m][xb + 96]), s[m]))));
                         }
                     }
                     _Pragma("unroll")

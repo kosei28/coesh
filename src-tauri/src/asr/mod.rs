@@ -1,11 +1,11 @@
-pub mod embedded_cohere;
-pub mod metal_runtime;
+#[cfg(target_os = "macos")]
+pub mod cohere;
 pub mod openai_compat;
 pub mod streaming;
-pub mod weight_pack;
 
 use crate::audio::encode_wav_16k_mono;
 use crate::config::AsrConfig;
+use crate::models::uses_embedded_asr;
 use async_trait::async_trait;
 use serde::Serialize;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ pub struct TranscribeOptions {
     pub is_provisional: bool,
 }
 
-/// A decoded text piece paired with its estimated audio timestamp (in ms relative to chunk start).
+/// A decoded text piece paired with its estimated audio timestamp (ms relative to chunk start).
 #[derive(Debug, Clone)]
 pub struct TokenTiming {
     pub text: String,
@@ -49,17 +49,14 @@ pub trait AsrProvider: Send + Sync {
 
     async fn health_check(&self) -> ProviderHealth;
 
-    /// Optional warmup hook (e.g. preload embedded Metal graphs into memory).
     async fn preload(&self) -> anyhow::Result<()> {
         Ok(())
     }
 
-    /// Cooperatively abort any in-flight provisional live-preview transcription so a
-    /// checkpoint commit or push-to-talk release never waits behind stale preview work.
+    /// Cooperatively abort any in-flight provisional live-preview transcription.
     fn cancel_provisional(&self) {}
 
-    /// Fire-and-forget tiny GPU compute burst on hotkey press to bring Apple GPU out of
-    /// idle low-clock state before the first transcription runs.
+    /// Fire-and-forget GPU compute burst on hotkey press to wake idle GPU clocks.
     fn warmup_gpu(&self) {}
 
     /// Clear any cached prefix-verification hint when starting a new utterance/segment.
@@ -71,7 +68,7 @@ pub trait AsrProvider: Send + Sync {
         opts: &TranscribeOptions,
     ) -> anyhow::Result<TranscriptionResult>;
 
-    /// Direct 16 kHz mono f32 entry point (embedded engines override to avoid WAV encode/decode).
+    /// Direct 16 kHz mono f32 entry point (embedded engines override to avoid WAV round-trip).
     async fn transcribe_samples(
         &self,
         samples: &[f32],
@@ -82,24 +79,28 @@ pub trait AsrProvider: Send + Sync {
     }
 }
 
-/// Factory that instantiates the configured ASR provider.
 pub fn build_asr_provider(cfg: &AsrConfig) -> Arc<dyn AsrProvider> {
-    match cfg.provider.as_str() {
-        "embedded_cohere_nano"
-        | "cohere_transcribe_2_nano"
-        | "embedded_cohere"
-        | "cohere_transcribe_2" => {
-            Arc::new(embedded_cohere::EmbeddedCohereAsrProvider::new(cfg))
-        }
-        "openai_compatible" => Arc::new(openai_compat::OpenAiCompatAsrProvider::new(cfg)),
-        other => {
-            tracing::warn!("Unknown ASR provider '{other}', falling back to embedded_cohere_nano");
-            Arc::new(embedded_cohere::EmbeddedCohereAsrProvider::new(cfg))
-        }
+    if cfg.provider == "openai_compatible" {
+        return Arc::new(openai_compat::OpenAiCompatAsrProvider::new(cfg));
+    }
+    if !uses_embedded_asr(cfg) {
+        tracing::warn!(
+            provider = %cfg.provider,
+            "Unknown ASR provider, falling back to embedded Cohere Metal 4"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(cohere::CohereMetalAsrProvider::new(cfg))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tracing::warn!("Embedded Metal 4 ASR requires macOS, falling back to openai_compatible");
+        Arc::new(openai_compat::OpenAiCompatAsrProvider::new(cfg))
     }
 }
 
-/// Join multiple transcribed segments cleanly without injecting stray spaces between CJK/Japanese characters,
+/// Join transcribed segments without injecting stray spaces between CJK/Japanese characters
 /// while preserving word spaces between Latin/ASCII words.
 pub fn join_transcript_segments(segments: &[String]) -> String {
     let mut out = String::new();
@@ -155,18 +156,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn joins_japanese_without_spaces_and_english_with_spaces() {
+    fn join_transcript_segments_handles_cjk_latin_punctuation_and_blanks() {
+        assert_eq!(join_transcript_segments(&[]), "");
         assert_eq!(
-            join_transcript_segments(&["こんにちは、".into(), "今日はいい天気ですね。".into()]),
-            "こんにちは、今日はいい天気ですね。"
+            join_transcript_segments(&["  ".into(), "こんにちは。".into(), "今日は晴れです。".into()]),
+            "こんにちは。今日は晴れです。"
         );
         assert_eq!(
             join_transcript_segments(&["Hello".into(), "world".into(), "!".into()]),
             "Hello world!"
         );
         assert_eq!(
-            join_transcript_segments(&["Rustで".into(), "アプリを作る".into()]),
-            "Rustでアプリを作る"
+            join_transcript_segments(&["Apple".into(), "シリコン".into(), "M4".into()]),
+            "AppleシリコンM4"
         );
     }
 }

@@ -3,6 +3,8 @@ pub mod audio;
 pub mod config;
 pub mod llm;
 pub mod macos;
+#[cfg(target_os = "macos")]
+pub mod metal;
 pub mod models;
 pub mod orchestrator;
 pub mod tray;
@@ -73,16 +75,6 @@ fn activate_model(state: State<'_, AppState>, model_id: String) -> Result<AppCon
 }
 
 #[tauri::command]
-fn dismiss_setup(state: State<'_, AppState>) {
-    state.orchestrator.dismiss_setup_window();
-}
-
-#[tauri::command]
-fn open_settings_window(state: State<'_, AppState>, tab: Option<String>) {
-    state.orchestrator.open_settings_window(tab.as_deref());
-}
-
-#[tauri::command]
 fn settings_window_ready(state: State<'_, AppState>) {
     state.orchestrator.on_settings_frontend_ready();
 }
@@ -100,18 +92,6 @@ fn start_shortcut_capture(state: State<'_, AppState>, target: String) {
 #[tauri::command]
 fn cancel_shortcut_capture(state: State<'_, AppState>) {
     state.orchestrator.cancel_shortcut_capture();
-}
-
-#[tauri::command]
-async fn confirm_edit(state: State<'_, AppState>) -> Result<(), String> {
-    state.orchestrator.confirm_edit().await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn cancel_edit(state: State<'_, AppState>) -> Result<(), String> {
-    state.orchestrator.cancel_edit().await;
-    Ok(())
 }
 
 #[tauri::command]
@@ -151,11 +131,6 @@ fn check_macos_permissions() -> PermissionStatus {
 }
 
 #[tauri::command]
-fn request_macos_permissions() -> PermissionStatus {
-    request_permissions()
-}
-
-#[tauri::command]
 fn open_macos_permission_settings(section: String) -> Result<(), String> {
     open_permission_settings(&section)
 }
@@ -182,17 +157,16 @@ fn open_models_dir() -> Result<String, String> {
 }
 
 struct TeeWriter {
-    file: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
+    file: Option<Arc<parking_lot::Mutex<std::fs::File>>>,
 }
 
 impl std::io::Write for TeeWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let _ = std::io::stderr().write_all(buf);
         if let Some(f) = &self.file {
-            if let Ok(mut guard) = f.lock() {
-                let _ = guard.write_all(buf);
-                let _ = guard.flush();
-            }
+            let mut guard = f.lock();
+            let _ = guard.write_all(buf);
+            let _ = guard.flush();
         }
         Ok(buf.len())
     }
@@ -200,19 +174,26 @@ impl std::io::Write for TeeWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         let _ = std::io::stderr().flush();
         if let Some(f) = &self.file {
-            if let Ok(mut guard) = f.lock() {
-                let _ = guard.flush();
-            }
+            let _ = f.lock().flush();
         }
         Ok(())
     }
 }
 
+fn resolve_log_path() -> Option<std::path::PathBuf> {
+    if cfg!(debug_assertions) {
+        return std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(|p| p.join("koe.log"));
+    }
+    let dir = dirs::home_dir()?.join("Library/Logs/com.koe.app");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("koe.log"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let log_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(|p| p.join("koe.log"));
+    let log_path = resolve_log_path();
     let log_file = log_path
         .as_ref()
         .and_then(|p| {
@@ -222,7 +203,7 @@ pub fn run() {
                 .open(p)
                 .ok()
         })
-        .map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
+        .map(|f| Arc::new(parking_lot::Mutex::new(f)));
 
     tracing_subscriber::fmt()
         .with_ansi(false)
@@ -299,11 +280,7 @@ pub fn run() {
             cancel_model_download,
             delete_model,
             activate_model,
-            dismiss_setup,
-            open_settings_window,
             settings_window_ready,
-            confirm_edit,
-            cancel_edit,
             update_overlay_card_rect,
             get_config,
             get_default_config,
@@ -312,7 +289,6 @@ pub fn run() {
             cancel_shortcut_capture,
             get_system_status,
             check_macos_permissions,
-            request_macos_permissions,
             open_macos_permission_settings,
             open_config_file,
             open_models_dir,

@@ -1,22 +1,10 @@
-//! Unified "Speech Horizon" streaming ASR controller:
+//! Speech Horizon streaming ASR controller driven by model token timestamps and LocalAgreement-2:
 //!
-//! Instead of fixed 30s/35s chunks or ad-hoc silence VAD, all window transitions follow ONE
-//! unified principle driven by the ASR model's own token timestamps (`time_ms`) and stability:
-//!
-//! 1. **Empty (nothing recognized)**: Keep only a 600ms live pre-roll (`DropFront` at >= 1.6s),
-//!    automatically discarding leading silence or loud background noise alike.
-//! 2. **Settling (user paused after speaking)**: Once the recognized text is stable across
-//!    2 passes and no new tokens have appeared for 1.6s (complete sentence) or 2.8s (open clause),
-//!    commit cleanly and reset the rolling buffer to a 600ms pre-roll. Nothing stays dimmed forever,
-//!    and long noisy pauses never bloat the audio buffer toward the model's 35s limit.
-//! 3. **Active Speech (continuous horizon commit)**: While speaking continuously, commit earlier
-//!    stable boundaries once enough trailing audio ("horizon") has accumulated after them
-//!    (2.2s after sentence end, 3.6s after clause punct / 320ms breath pause, 4.5s after word/phrase),
-//!    keeping the active window compact (~3s–8s) to prevent long-window mel-norm wobble while
-//!    preserving the recent tail for clause, kanji, and self-correction adjustments.
-//!
-//! Completely independent of any configured language setting: relies on Unicode punctuation,
-//! acoustic pauses, Unicode whitespace, and script-automatic transitions.
+//! 1. Empty: retain a 600 ms pre-roll, dropping leading unrecognized audio once >= 1.6 s.
+//! 2. Settling: commit once the hypothesis is stable across 2 passes and idle past speech end
+//!    (1.6 s after sentence punctuation, 2.8 s after an open clause), resetting to a 600 ms pre-roll.
+//! 3. Active speech: commit earlier stable boundaries once their trailing horizon matures
+//!    (2.2 s sentence, 3.6 s clause/pause, 4.5 s word/phrase).
 
 use crate::asr::{join_transcript_segments, TokenTiming, TranscriptionResult};
 use crate::audio::TARGET_SAMPLE_RATE;
@@ -26,33 +14,18 @@ const SAMPLES_PER_MS: usize = SR / 1000; // 16
 
 /// Pre-roll kept at the live edge after trimming empty noise or settling a finished utterance.
 pub const PRE_ROLL_MS: u64 = 600;
-/// Conservative offset added to `last_tok_ms` to approximate true acoustic end of the final syllable.
-pub const SPEECH_END_PAD_MS: u64 = 500;
-/// Trim leading unrecognized audio (silence OR continuous background noise) once it reaches this length.
-pub const LEAD_NOISE_TRIM_TRIGGER_MS: u64 = 1_600;
-
-/// Settle-commit idle time after a complete sentence (ending in sentence punctuation).
-pub const SETTLE_SENTENCE_IDLE_MS: u64 = 1_600;
-/// Settle-commit idle time after an open phrase (no sentence punctuation), giving thinking grace
-/// while still committing cleanly so text never stays dimmed forever.
-pub const SETTLE_FRAGMENT_IDLE_MS: u64 = 2_800;
-
-/// Continuous-speech horizon thresholds (minimum trailing audio kept *after* the cut):
-pub const SENTENCE_HORIZON_MS: u64 = 2_200;
-pub const SENTENCE_MIN_WINDOW_MS: u64 = 4_500;
-
-pub const CLAUSE_HORIZON_MS: u64 = 3_600;
-pub const CLAUSE_MIN_WINDOW_MS: u64 = 7_500;
-
-pub const PHRASE_HORIZON_MS: u64 = 4_500;
-pub const PHRASE_MIN_WINDOW_MS: u64 = 12_000;
-
-/// Minimum stable characters past a boundary required during continuous speech so an oscillating
-/// edge punctuation mark does not trigger a commit mid-wobble.
-pub const BOUNDARY_LOOKAHEAD_CHARS: usize = 2;
-
-/// Hard safety ceiling (well below Cohere's 35s limit) for run-on speech with zero punctuation.
-pub const SAFETY_MAX_AUDIO_MS: u64 = 22_000;
+const SPEECH_END_PAD_MS: u64 = 500;
+const LEAD_NOISE_TRIM_TRIGGER_MS: u64 = 1_600;
+const SETTLE_SENTENCE_IDLE_MS: u64 = 1_600;
+const SETTLE_FRAGMENT_IDLE_MS: u64 = 2_800;
+const SENTENCE_HORIZON_MS: u64 = 2_200;
+const SENTENCE_MIN_WINDOW_MS: u64 = 4_500;
+const CLAUSE_HORIZON_MS: u64 = 3_600;
+const CLAUSE_MIN_WINDOW_MS: u64 = 7_500;
+const PHRASE_HORIZON_MS: u64 = 4_500;
+const PHRASE_MIN_WINDOW_MS: u64 = 12_000;
+const BOUNDARY_LOOKAHEAD_CHARS: usize = 2;
+const SAFETY_MAX_AUDIO_MS: u64 = 22_000;
 
 /// Mutation to apply to the live rolling audio buffer after processing an ASR pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +74,10 @@ impl RollingAudioBuffer {
 
     pub fn len(&self) -> usize {
         self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
     }
 
     pub fn duration_ms(&self) -> u64 {
@@ -163,6 +140,12 @@ impl RollingAudioBuffer {
     }
 }
 
+impl Default for RollingAudioBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Stateful streaming text & segmentation controller for a single push-to-talk session.
 pub struct StreamingSession {
     committed_segments: Vec<String>,
@@ -176,13 +159,13 @@ pub struct StreamingSession {
 impl StreamingSession {
     pub fn new(initial_committed: Option<String>, max_chunk_ms: u64) -> Self {
         let mut committed_segments = Vec::new();
-        if let Some(prev) = initial_committed {
-            if !prev.trim().is_empty() {
-                committed_segments.push(prev.trim().to_string());
-            }
+        if let Some(prev) = initial_committed
+            && !prev.trim().is_empty()
+        {
+            committed_segments.push(prev.trim().to_string());
         }
         // Keep safety ceiling comfortably below Cohere's 35s max clip while honoring smaller configs.
-        let safety_max_audio_ms = max_chunk_ms.min(SAFETY_MAX_AUDIO_MS).max(8_000);
+        let safety_max_audio_ms = max_chunk_ms.clamp(8_000, SAFETY_MAX_AUDIO_MS);
         Self {
             committed_segments,
             prev_text: String::new(),
@@ -285,37 +268,37 @@ impl StreamingSession {
         }
 
         // 3. Active speech: commit earlier stable boundary once its trailing horizon has matured.
-        if has_timings && snap_ms >= SENTENCE_MIN_WINDOW_MS && lcp_bytes > 0 {
-            if let Some((commit_tok_idx, commit_byte_end)) = choose_horizon_commit(
+        if has_timings
+            && snap_ms >= SENTENCE_MIN_WINDOW_MS
+            && lcp_bytes > 0
+            && let Some((commit_tok_idx, commit_byte_end)) = choose_horizon_commit(
                 &effective_text,
                 &effective_tokens,
                 lcp_bytes,
                 snap_ms,
                 self.safety_max_audio_ms,
-            ) {
-                let commit_piece = effective_text[..commit_byte_end].trim().to_string();
-                let tail_piece = effective_text[commit_byte_end..].trim().to_string();
-                if !commit_piece.is_empty() && !tail_piece.is_empty() {
-                    if let Some(cut_sample) = find_acoustic_cut_sample(
-                        snap_samples,
-                        &effective_tokens,
-                        commit_tok_idx,
-                    ) {
-                        self.committed_segments.push(commit_piece.clone());
-                        self.provisional_text = tail_piece.clone();
-                        self.prev_text = tail_piece.clone();
-                        self.same_hyp_count = 1;
-                        self.post_commit_guard = true;
-                        return StreamingUpdate {
-                            newly_committed: Some(commit_piece),
-                            committed_text: self.committed_text(),
-                            provisional_text: tail_piece,
-                            mutation: AudioMutation::DropFront {
-                                cut_samples: cut_sample,
-                            },
-                        };
-                    }
-                }
+            )
+        {
+            let commit_piece = effective_text[..commit_byte_end].trim().to_string();
+            let tail_piece = effective_text[commit_byte_end..].trim().to_string();
+            if !commit_piece.is_empty()
+                && !tail_piece.is_empty()
+                && let Some(cut_sample) =
+                    find_acoustic_cut_sample(snap_samples, &effective_tokens, commit_tok_idx)
+            {
+                self.committed_segments.push(commit_piece.clone());
+                self.provisional_text = tail_piece.clone();
+                self.prev_text = tail_piece.clone();
+                self.same_hyp_count = 1;
+                self.post_commit_guard = true;
+                return StreamingUpdate {
+                    newly_committed: Some(commit_piece),
+                    committed_text: self.committed_text(),
+                    provisional_text: tail_piece,
+                    mutation: AudioMutation::DropFront {
+                        cut_samples: cut_sample,
+                    },
+                };
             }
         }
 
@@ -680,14 +663,14 @@ fn last_non_punct_time_ms(tokens: &[TokenTiming], k: usize) -> u64 {
 }
 
 /// Find the quietest acoustic valley sample index between committed token `k` and kept token `k + 1`.
-fn find_acoustic_cut_sample(
+pub(crate) fn find_acoustic_cut_sample(
     samples: &[f32],
     tokens: &[TokenTiming],
     k: usize,
 ) -> Option<usize> {
     let snap_len = samples.len();
+    let next_ms = tokens.get(k + 1)?.time_ms;
     let last_word_ms = last_non_punct_time_ms(tokens, k);
-    let next_ms = tokens[k + 1].time_ms;
 
     let (lo_ms, hi_ms) = if next_ms > last_word_ms + 500 {
         let lo = next_ms.saturating_sub(420).max(last_word_ms + 180);
@@ -820,16 +803,24 @@ pub fn dedup_committed_overlap(
     }
     let trimmed_text = new_t[strip_bytes..].to_string();
 
+    // Account for leading whitespace trimmed from `new_text` when `tokens` still carries it.
+    let tok_total_bytes: usize = tokens.iter().map(|t| t.text.len()).sum();
+    let token_strip_bytes = if tok_total_bytes == new_text.len() {
+        strip_bytes + (new_text.len() - new_t.len())
+    } else {
+        strip_bytes
+    };
+
     let mut new_tokens = Vec::new();
     let mut consumed = 0usize;
     for tok in tokens {
         let tok_end = consumed + tok.text.len();
-        if tok_end <= strip_bytes {
+        if tok_end <= token_strip_bytes {
             consumed = tok_end;
             continue;
         }
-        if consumed < strip_bytes {
-            let cut = strip_bytes - consumed;
+        if consumed < token_strip_bytes {
+            let cut = tok.text.ceil_char_boundary(token_strip_bytes - consumed);
             let piece = tok.text[cut..].to_string();
             if !piece.is_empty() {
                 new_tokens.push(TokenTiming {
@@ -1088,13 +1079,127 @@ mod tests {
 
     #[test]
     fn rolling_buffer_preserves_new_audio_appended_during_inference() {
-        let mut buf = RollingAudioBuffer::new();
+        let mut buf = RollingAudioBuffer::default();
+        assert!(buf.is_empty());
         buf.push(&vec![1.0; SR * 6]);
         let (rev, _snap) = buf.snapshot();
+        buf.mark_covered(rev, SR * 5);
         buf.push(&vec![2.0; SR]);
+        assert_eq!(buf.uncovered_tail().len(), SR * 2);
+
+        // Stale revision mutation is safely ignored.
+        assert!(!buf.apply_mutation(rev + 99, &AudioMutation::DropFront { cut_samples: SR }));
+
         let applied = buf.apply_mutation(rev, &AudioMutation::DropFront { cut_samples: SR * 4 });
         assert!(applied);
         assert_eq!(buf.len(), SR * 3);
         assert_eq!(buf.samples[SR * 2], 2.0);
+        assert_eq!(buf.uncovered_tail().len(), SR * 2);
+
+        let all = buf.take_all();
+        assert_eq!(all.len(), SR * 3);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn dedup_committed_overlap_slices_multibyte_tokens_cleanly() {
+        let (text, tokens) = mk_toks(&[("ですね、音声", 100), ("認識です。", 400)]);
+        let (clean, new_toks) = dedup_committed_overlap("今日はいい天気ですね。", &text, &tokens);
+        assert_eq!(clean, "音声認識です。");
+        let joined: String = new_toks.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(joined, clean);
+        assert_eq!(new_toks.len(), 2);
+        assert_eq!(new_toks[0].time_ms, 100);
+    }
+
+    #[test]
+    fn find_acoustic_cut_sample_picks_quiet_valley_between_tokens() {
+        let mut audio = vec![0.5_f32; SR * 6];
+        // Carve a quiet valley around 2.60s..2.80s between token k (1.8s) and k+1 (3.0s).
+        let valley_start = 2_600 * SAMPLES_PER_MS;
+        let valley_end = 2_800 * SAMPLES_PER_MS;
+        for s in &mut audio[valley_start..valley_end] {
+            *s = 0.0;
+        }
+        let (_, tokens) = mk_toks(&[("前半", 1_800), ("後半", 3_000)]);
+        let cut = find_acoustic_cut_sample(&audio, &tokens, 0).expect("cut sample");
+        assert!(
+            (valley_start..=valley_end).contains(&cut),
+            "expected cut inside quiet valley [{valley_start}, {valley_end}], got {cut}"
+        );
+    }
+
+    #[test]
+    fn finalize_uses_explicit_tail_or_provisional_and_dedups() {
+        let mut s1 = StreamingSession::new(Some("最初。".to_string()), 35_000);
+        let res = TranscriptionResult {
+            text: "続きです。".to_string(),
+            detected_language: None,
+            tokens: Vec::new(),
+        };
+        let _ = s1.on_live_result(&vec![0.0; SR], &res);
+        assert!(s1.has_any_text());
+        assert_eq!(s1.finalize(None), "最初。続きです。");
+
+        let mut s2 = StreamingSession::new(None, 35_000);
+        s2.committed_segments.push("今日はいい天気ですね。".to_string());
+        s2.post_commit_guard = true;
+        assert_eq!(
+            s2.finalize(Some("ですね、また明日。")),
+            "今日はいい天気ですね。また明日。"
+        );
+    }
+
+    #[test]
+    fn dedup_committed_overlap_handles_leading_whitespace_with_tokens() {
+        let (text, tokens) = mk_toks(&[("  ですね、", 100), ("続きです。", 400)]);
+        let (clean, new_toks) = dedup_committed_overlap("今日はいい天気ですね。", &text, &tokens);
+        assert_eq!(clean, "続きです。");
+        let joined: String = new_toks.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(joined, clean);
+    }
+
+    #[test]
+    fn no_space_phrase_pause_and_safety_ceiling_tiers() {
+        // Tier 2 helper: Japanese particle -> content start, Chinese particle -> content, CJK<->Latin.
+        assert!(is_no_space_phrase_boundary("今日は", "天気"));
+        assert!(is_no_space_phrase_boundary("我们去了", "公园"));
+        assert!(is_no_space_phrase_boundary("Apple", "シリコン"));
+        assert!(!is_no_space_phrase_boundary("こんに", "ちは"));
+
+        // Tier 3: clear breath pause (>= 320ms) without punctuation at >= 7.5s with >= 3.6s tail horizon.
+        let mut sess_pause = StreamingSession::new(None, 35_000);
+        let audio_9s = vec![0.02_f32; SR * 9];
+        let (p_txt, p_toks) = mk_toks(&[
+            ("最初の話題", 1_000),
+            ("について", 2_000),
+            ("次の話題を", 3_200),
+            ("続けて", 6_500),
+            ("話します", 7_500),
+        ]);
+        let res_p = TranscriptionResult {
+            text: p_txt,
+            detected_language: None,
+            tokens: p_toks,
+        };
+        assert!(sess_pause.on_live_result(&audio_9s, &res_p).newly_committed.is_none());
+        let upd_p = sess_pause.on_live_result(&audio_9s, &res_p);
+        assert_eq!(upd_p.newly_committed.as_deref(), Some("最初の話題について"));
+        assert_eq!(upd_p.provisional_text, "次の話題を続けて話します");
+
+        // Remote provider fallback (no token timings) commits at safety ceiling.
+        let mut sess_remote = StreamingSession::new(None, 8_000);
+        let audio_8s = vec![0.02_f32; SR * 8];
+        let res_remote = TranscriptionResult {
+            text: "リモート音声認識の長い発話".to_string(),
+            detected_language: None,
+            tokens: Vec::new(),
+        };
+        let upd_r = sess_remote.on_live_result(&audio_8s, &res_remote);
+        assert_eq!(
+            upd_r.newly_committed.as_deref(),
+            Some("リモート音声認識の長い発話")
+        );
+        assert!(upd_r.provisional_text.is_empty());
     }
 }
