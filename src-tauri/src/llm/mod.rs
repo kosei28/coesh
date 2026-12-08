@@ -22,6 +22,8 @@ pub struct EditRequest {
     pub system_prompt: String,
     pub temperature: f32,
     pub reasoning: bool,
+    /// Soft/hard upper bound on internal thinking tokens when `reasoning == true` (`0` = unlimited).
+    pub reasoning_budget_tokens: u32,
     /// Previous edit turns while the current floating HUD session has remained open.
     pub history: Vec<EditTurn>,
     /// Cooperative cancellation flag checked per token/chunk so Esc or shortcut interruption aborts immediately.

@@ -212,11 +212,19 @@ pub struct LlmConfig {
     pub api_key: Option<String>,
     /// Generation temperature.
     pub temperature: f32,
-    /// Enable LLM internal reasoning / thinking tokens (default `false` for fast, clean edits).
-    /// Even when `true`, reasoning traces are stripped from the HUD and final pasted text.
+    /// Enable LLM internal reasoning / thinking tokens for AI text editing (default `true`).
+    /// Reasoning traces are automatically stripped from the HUD and final pasted text.
+    #[serde(default = "default_true")]
+    pub edit_reasoning: bool,
+    /// Enable LLM internal reasoning / thinking tokens for post-ASR dictation polishing (default `false`).
+    /// Reasoning traces are automatically stripped from the HUD and final pasted text.
     #[serde(default)]
-    pub reasoning: bool,
-    /// Optional post-processing on dictation commit: use the LLM (without reasoning) to adjust
+    pub polish_reasoning: bool,
+    /// Maximum thinking tokens allowed when reasoning is enabled (`0` = unlimited).
+    /// Keeps Gemma 4 concise and prevents overthinking / long waits during inline edits.
+    #[serde(default = "default_reasoning_budget_tokens")]
+    pub reasoning_budget_tokens: u32,
+    /// Optional post-processing on dictation commit: use the LLM to adjust
     /// punctuation and obvious ASR mis-conversions while preserving spoken style & original wording.
     #[serde(default = "default_true")]
     pub polish_dictation: bool,
@@ -229,6 +237,10 @@ pub struct LlmConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_reasoning_budget_tokens() -> u32 {
+    192
 }
 
 fn default_polish_system_prompt() -> String {
@@ -256,7 +268,9 @@ impl Default for LlmConfig {
             endpoint: "http://127.0.0.1:11434".to_string(),
             api_key: None,
             temperature: 0.2,
-            reasoning: false,
+            edit_reasoning: true,
+            polish_reasoning: false,
+            reasoning_budget_tokens: default_reasoning_budget_tokens(),
             polish_dictation: true,
             edit_system_prompt: concat!(
                 "You are a precise inline text editor inside a macOS dictation app.\n",
@@ -375,4 +389,31 @@ pub fn save_config(cfg: &AppConfig) -> anyhow::Result<PathBuf> {
     let json = serde_json::to_string_pretty(cfg)?;
     fs::write(&path, json)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_defaults_are_separate_for_edit_and_polish() {
+        let cfg = AppConfig::default();
+        assert!(cfg.llm.edit_reasoning);
+        assert!(!cfg.llm.polish_reasoning);
+        assert_eq!(cfg.llm.reasoning_budget_tokens, 192);
+
+        // Legacy config.json with single `reasoning` field cleanly uses the new separate defaults.
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"llm":{"reasoning":false}}"#).expect("parse legacy config");
+        assert!(legacy.llm.edit_reasoning);
+        assert!(!legacy.llm.polish_reasoning);
+
+        // Explicit separate overrides work independently.
+        let custom: AppConfig = serde_json::from_str(
+            r#"{"llm":{"edit_reasoning":false,"polish_reasoning":true}}"#,
+        )
+        .expect("parse custom config");
+        assert!(!custom.llm.edit_reasoning);
+        assert!(custom.llm.polish_reasoning);
+    }
 }

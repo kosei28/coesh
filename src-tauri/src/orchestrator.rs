@@ -953,7 +953,8 @@ impl AppOrchestrator {
                         instruction: "元の入力内容や語順・話し言葉の雰囲気をそのまま維持しつつ、明らかな音声認識ミス・誤変換の修正と、意味を変えない自然な句読点・記号の調整だけを行ってください。接続詞を補ったり、別の意図のまとまりを読点（、）で無理に一文へ繋いだりせず、不完全な文でも意味の切れ目では句点（。）で区切って構いません。".to_string(),
                         system_prompt: cfg.llm.polish_system_prompt.clone(),
                         temperature: 0.1,
-                        reasoning: false,
+                        reasoning: cfg.llm.polish_reasoning,
+                        reasoning_budget_tokens: cfg.llm.reasoning_budget_tokens,
                         history: Vec::new(),
                         cancel: Arc::clone(&cancel),
                     };
@@ -1050,7 +1051,8 @@ impl AppOrchestrator {
                     instruction: final_transcript.clone(),
                     system_prompt: cfg.llm.edit_system_prompt.clone(),
                     temperature: cfg.llm.temperature,
-                    reasoning: cfg.llm.reasoning,
+                    reasoning: cfg.llm.edit_reasoning,
+                    reasoning_budget_tokens: cfg.llm.reasoning_budget_tokens,
                     history: history.clone(),
                     cancel: Arc::clone(&cancel),
                 };

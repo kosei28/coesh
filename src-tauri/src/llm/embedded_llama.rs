@@ -168,6 +168,11 @@ fn format_gemma4_chat_prompt(req: &EditRequest) -> String {
         prompt.push_str("<|think|>\n");
     }
     prompt.push_str(req.system_prompt.trim());
+    if req.reasoning {
+        prompt.push_str(
+            "\nKeep your internal reasoning very brief (2-4 short lines max): quickly identify the exact edits needed without overthinking or second-guessing, then output the final text immediately.",
+        );
+    }
     prompt.push_str("<turn|>\n");
 
     if req.history.is_empty() {
@@ -210,7 +215,8 @@ fn run_llama_edit(
     let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
     anyhow::ensure!(!tokens.is_empty(), "Failed to tokenize prompt");
 
-    let n_ctx = (tokens.len() as u32 + 2048).clamp(4096, 16384);
+    let max_gen: u32 = if req.reasoning { 4096 } else { 2048 };
+    let n_ctx = (tokens.len() as u32 + max_gen + 16).clamp(4096, 16384);
     let ctx_params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(n_ctx));
     let mut ctx = engine
         .model
@@ -238,10 +244,11 @@ fn run_llama_edit(
     };
 
     let mut n_cur = tokens.len() as i32;
-    let max_gen = 2048;
     let mut decoder = encoding_rs::UTF_8.new_decoder();
     let mut full_text = String::new();
     let mut filter = ThoughtStreamFilter::new();
+    let mut thought_tokens: u32 = 0;
+    let mut forced_thought_close = false;
 
     for _ in 0..max_gen {
         if req.cancel.load(Ordering::Acquire) {
@@ -277,6 +284,51 @@ fn run_llama_edit(
         batch.add(token, n_cur, &[0], true)?;
         n_cur += 1;
         ctx.decode(&mut batch).context("llama.cpp decode failed")?;
+
+        // Enforce a concise thinking budget by closing the thought channel cleanly when exceeded.
+        if let Some(end_tag) = filter.active_end_tag() {
+            thought_tokens += 1;
+            if req.reasoning_budget_tokens > 0
+                && thought_tokens >= req.reasoning_budget_tokens
+                && !forced_thought_close
+            {
+                forced_thought_close = true;
+                let close_str = format!("\n{end_tag}\n");
+                let close_tokens = vocab.tokenize(close_str.as_bytes(), false, true);
+                if !close_tokens.is_empty()
+                    && (n_cur as u32) + (close_tokens.len() as u32) < n_ctx
+                {
+                    batch.clear();
+                    let last_close = close_tokens.len() - 1;
+                    for (idx, &ctok) in close_tokens.iter().enumerate() {
+                        batch.add(ctok, n_cur, &[0], idx == last_close)?;
+                        n_cur += 1;
+                    }
+                    ctx.decode(&mut batch)
+                        .context("llama.cpp decode failed while closing thought channel")?;
+                    full_text.push_str(&close_str);
+                    if let Some(clean_chunk) = filter.push(&close_str) {
+                        if !clean_chunk.is_empty() {
+                            on_delta(&clean_chunk);
+                        }
+                    }
+                    info!(
+                        thought_tokens,
+                        budget = req.reasoning_budget_tokens,
+                        "Reasoning token budget reached; closing thought channel"
+                    );
+                }
+            }
+        }
+    }
+
+    if req.reasoning {
+        info!(
+            thought_tokens,
+            forced_close = forced_thought_close,
+            budget = req.reasoning_budget_tokens,
+            "Gemma 4 reasoning edit finished"
+        );
     }
 
     if let Some(tail) = filter.finish() {
@@ -309,6 +361,10 @@ impl ThoughtStreamFilter {
             active_end_tag: None,
             emitted_any: false,
         }
+    }
+
+    fn active_end_tag(&self) -> Option<&'static str> {
+        self.active_end_tag
     }
 
     fn push(&mut self, piece: &str) -> Option<String> {
