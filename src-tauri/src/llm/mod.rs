@@ -1,5 +1,7 @@
 pub mod anthropic;
-pub mod embedded_llama;
+pub mod gguf;
+#[cfg(target_os = "macos")]
+pub mod metal_gemma4;
 pub mod ollama;
 pub mod openai_compat;
 
@@ -14,6 +16,9 @@ pub struct EditTurn {
     pub instruction: String,
     pub result: String,
 }
+
+/// Static instruction used by Dictation Polish mode (shared by orchestrator & speculative prefill).
+pub const POLISH_INSTRUCTION: &str = "元の入力内容や語順・話し言葉の雰囲気をそのまま維持しつつ、明らかな音声認識ミス・誤変換の修正と、意味を変えない自然な句読点・記号の調整だけを行ってください。接続詞を補ったり、別の意図のまとまりを読点（、）で無理に一文へ繋いだりせず、不完全な文でも意味の切れ目では句点（。）で区切って構いません。";
 
 #[derive(Debug, Clone)]
 pub struct EditRequest {
@@ -30,6 +35,9 @@ pub struct EditRequest {
     pub context_after: Option<String>,
     /// Previous edit turns while the current floating HUD session has remained open.
     pub history: Vec<EditTurn>,
+    /// When `true` (Dictation Polish mode), place the static `<instruction>` BEFORE `<selected_text>`
+    /// so the entire prompt prefix + streaming committed speech can be KV-prefilled while speaking.
+    pub instruction_first: bool,
     /// Cooperative cancellation flag checked per token/chunk so Esc or shortcut interruption aborts immediately.
     pub cancel: Arc<AtomicBool>,
 }
@@ -60,6 +68,9 @@ pub trait LlmProvider: Send + Sync {
         Ok(())
     }
 
+    /// Optional speculative background KV-cache prefill while the user is speaking.
+    async fn prefill_prefix(&self, _prompt_prefix: String) {}
+
     async fn edit_text_stream(
         &self,
         req: &EditRequest,
@@ -70,14 +81,25 @@ pub trait LlmProvider: Send + Sync {
 /// Factory for swappable LLM backends.
 pub fn build_llm_provider(cfg: &LlmConfig) -> Arc<dyn LlmProvider> {
     match cfg.provider.as_str() {
-        "embedded_llama_cpp" => Arc::new(embedded_llama::EmbeddedLlamaLlmProvider::new(cfg)),
+        "embedded_llama_cpp" => build_embedded_llm(cfg),
         "ollama" => Arc::new(ollama::OllamaLlmProvider::new(cfg)),
         "openai_compatible" => Arc::new(openai_compat::OpenAiCompatLlmProvider::new(cfg)),
         "anthropic" => Arc::new(anthropic::AnthropicLlmProvider::new(cfg)),
         other => {
             tracing::warn!("Unknown LLM provider '{other}', falling back to embedded_llama_cpp");
-            Arc::new(embedded_llama::EmbeddedLlamaLlmProvider::new(cfg))
+            build_embedded_llm(cfg)
         }
+    }
+}
+
+fn build_embedded_llm(cfg: &LlmConfig) -> Arc<dyn LlmProvider> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(metal_gemma4::EmbeddedGemma4MetalProvider::new(cfg))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(ollama::OllamaLlmProvider::new(cfg))
     }
 }
 
@@ -87,37 +109,59 @@ pub fn build_edit_user_prompt(
     context_before: Option<&str>,
     context_after: Option<&str>,
 ) -> String {
+    build_edit_user_prompt_ordered(selected_text, instruction, context_before, context_after, false)
+}
+
+pub fn build_edit_user_prompt_ordered(
+    selected_text: &str,
+    instruction: &str,
+    context_before: Option<&str>,
+    context_after: Option<&str>,
+    instruction_first: bool,
+) -> String {
     let before = context_before.filter(|s| !s.trim().is_empty());
     let after = context_after.filter(|s| !s.trim().is_empty());
 
-    if before.is_none() && after.is_none() {
-        return format!(
-            "<selected_text>\n{selected_text}\n</selected_text>\n\n<instruction>\n{instruction}\n</instruction>\n\nOutput ONLY the edited replacement text:"
+    let mut prompt = String::with_capacity(selected_text.len() + instruction.len() + 512);
+    let has_ctx = before.is_some() || after.is_some();
+    if has_ctx {
+        prompt.push_str(
+            "<surrounding_context note=\"reference only — match terminology, tone, and continuity, but NEVER repeat or include any of this surrounding text in your output\">\n",
         );
+        if let Some(b) = before {
+            prompt.push_str("<before>\n");
+            prompt.push_str(b);
+            prompt.push_str("\n</before>\n");
+        }
+        if let Some(a) = after {
+            prompt.push_str("<after>\n");
+            prompt.push_str(a);
+            prompt.push_str("\n</after>\n");
+        }
+        prompt.push_str("</surrounding_context>\n\n");
     }
 
-    let mut prompt = String::with_capacity(selected_text.len() + instruction.len() + 512);
-    prompt.push_str(
-        "<surrounding_context note=\"reference only — match terminology, tone, and continuity, but NEVER repeat or include any of this surrounding text in your output\">\n",
-    );
-    if let Some(b) = before {
-        prompt.push_str("<before>\n");
-        prompt.push_str(b);
-        prompt.push_str("\n</before>\n");
+    if instruction_first {
+        prompt.push_str("<instruction>\n");
+        prompt.push_str(instruction);
+        prompt.push_str("\n</instruction>\n\n<selected_text>\n");
+        prompt.push_str(selected_text);
+        prompt.push_str("\n</selected_text>\n\nOutput ONLY the edited replacement text:");
+    } else if !has_ctx {
+        prompt.push_str("<selected_text>\n");
+        prompt.push_str(selected_text);
+        prompt.push_str("\n</selected_text>\n\n<instruction>\n");
+        prompt.push_str(instruction);
+        prompt.push_str("\n</instruction>\n\nOutput ONLY the edited replacement text:");
+    } else {
+        prompt.push_str("<selected_text>\n");
+        prompt.push_str(selected_text);
+        prompt.push_str("\n</selected_text>\n\n<instruction>\n");
+        prompt.push_str(instruction);
+        prompt.push_str(
+            "\n</instruction>\n\nOutput ONLY the replacement text for <selected_text> (do NOT include text from <surrounding_context>):",
+        );
     }
-    if let Some(a) = after {
-        prompt.push_str("<after>\n");
-        prompt.push_str(a);
-        prompt.push_str("\n</after>\n");
-    }
-    prompt.push_str("</surrounding_context>\n\n");
-    prompt.push_str("<selected_text>\n");
-    prompt.push_str(selected_text);
-    prompt.push_str("\n</selected_text>\n\n<instruction>\n");
-    prompt.push_str(instruction);
-    prompt.push_str(
-        "\n</instruction>\n\nOutput ONLY the replacement text for <selected_text> (do NOT include text from <surrounding_context>):",
-    );
     prompt
 }
 

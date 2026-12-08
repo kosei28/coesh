@@ -995,7 +995,86 @@ impl AppOrchestrator {
         let asr = self.asr.read().clone();
         let llm = self.llm.read().clone();
 
+        let will_polish_dictation = mode == SessionMode::Dictate
+            && cfg.llm.polish_dictation
+            && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
+        let will_run_edit = mode == SessionMode::Edit
+            && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
+
+        // Build helper closure for speculative background KV-cache prefill while the user speaks.
+        #[cfg(target_os = "macos")]
+        let build_spec_prefix: Option<Arc<dyn Fn(Option<&str>) -> String + Send + Sync>> =
+            if will_polish_dictation {
+                let sys = cfg.llm.polish_system_prompt.clone();
+                let reasoning = cfg.llm.polish_reasoning;
+                let (cb, ca) = match &surrounding_context {
+                    Some(ctx) => (
+                        (!ctx.before.trim().is_empty()).then(|| ctx.before.clone()),
+                        (!ctx.after.trim().is_empty()).then(|| ctx.after.clone()),
+                    ),
+                    None => (None, None),
+                };
+                Some(Arc::new(move |committed: Option<&str>| {
+                    crate::llm::metal_gemma4::format_gemma4_polish_speculative_prefix(
+                        &sys,
+                        reasoning,
+                        cb.as_deref(),
+                        ca.as_deref(),
+                        crate::llm::POLISH_INSTRUCTION,
+                        committed,
+                    )
+                }))
+            } else if will_run_edit {
+                let sys = cfg.llm.edit_system_prompt.clone();
+                let reasoning = cfg.llm.edit_reasoning;
+                let (orig, hist, edit_ctx) = match &existing_edit {
+                    Some(prev) => (
+                        prev.original_text.clone(),
+                        prev.turns.clone(),
+                        prev.surrounding_context.clone().or_else(|| surrounding_context.clone()),
+                    ),
+                    None => (
+                        selected_text.clone().unwrap_or_default(),
+                        Vec::new(),
+                        surrounding_context.clone(),
+                    ),
+                };
+                let (cb, ca) = match &edit_ctx {
+                    Some(ctx) => (
+                        (!ctx.before.trim().is_empty()).then(|| ctx.before.clone()),
+                        (!ctx.after.trim().is_empty()).then(|| ctx.after.clone()),
+                    ),
+                    None => (None, None),
+                };
+                Some(Arc::new(move |committed: Option<&str>| {
+                    crate::llm::metal_gemma4::format_gemma4_edit_speculative_prefix(
+                        &sys,
+                        reasoning,
+                        cb.as_deref(),
+                        ca.as_deref(),
+                        &orig,
+                        &hist,
+                        committed,
+                    )
+                }))
+            } else {
+                None
+            };
+
+        // Fire initial speculative KV prefill immediately on Push-to-Talk press so `<system>`,
+        // `<surrounding_context>`, and `<selected_text>` (or `<instruction>`) are already hot in GPU
+        // memory before the user even finishes speaking!
+        #[cfg(target_os = "macos")]
+        if let Some(ref builder) = build_spec_prefix {
+            let initial_prefix = builder(carried_dictation.as_deref());
+            let llm_bg = Arc::clone(&llm);
+            tauri::async_runtime::spawn(async move {
+                llm_bg.prefill_prefix(initial_prefix).await;
+            });
+        }
+
         let rolling_audio = Arc::new(parking_lot::Mutex::new(RollingAudioBuffer::new()));
+        let initial_committed_len = carried_dictation.as_ref().map(|s| s.len()).unwrap_or(0);
         let streaming = Arc::new(parking_lot::Mutex::new(StreamingSession::new(
             carried_dictation,
             cfg.vad.max_chunk_ms,
@@ -1006,10 +1085,14 @@ impl AppOrchestrator {
         // Single continuous streaming ASR worker:
         // - Transcribes the active rolling window as new speech arrives
         // - Incrementally commits stable earlier clauses/sentences while retaining the recent tail
+        // - Incrementally extends LLM KV-cache prefill as stable clauses commit
         // - Automatically trims/compacts ASR-unrecognized spans (works even in noisy rooms!)
         let asr_worker = {
             let orch = Arc::clone(&self);
             let asr = Arc::clone(&asr);
+            let llm_bg = Arc::clone(&llm);
+            #[cfg(target_os = "macos")]
+            let spec_builder = build_spec_prefix.clone();
             let rolling_audio = Arc::clone(&rolling_audio);
             let streaming = Arc::clone(&streaming);
             let released_ref = Arc::clone(&released);
@@ -1021,6 +1104,8 @@ impl AppOrchestrator {
             };
             tauri::async_runtime::spawn(async move {
                 let mut first_error: Option<String> = None;
+                #[cfg(target_os = "macos")]
+                let mut last_prefilled_len = initial_committed_len;
                 loop {
                     notify.notified().await;
                     if released_ref.load(Ordering::Acquire) {
@@ -1060,6 +1145,17 @@ impl AppOrchestrator {
                                 }
                             }
                             if !released_ref.load(Ordering::Acquire) {
+                                #[cfg(target_os = "macos")]
+                                if let Some(ref builder) = spec_builder {
+                                    if update.committed_text.len() >= last_prefilled_len + 24 {
+                                        last_prefilled_len = update.committed_text.len();
+                                        let prefix = builder(Some(&update.committed_text));
+                                        let llm_inc = Arc::clone(&llm_bg);
+                                        tauri::async_runtime::spawn(async move {
+                                            llm_inc.prefill_prefix(prefix).await;
+                                        });
+                                    }
+                                }
                                 {
                                     let mut hud = orch.hud.write();
                                     hud.committed_text = update.committed_text;
@@ -1155,10 +1251,6 @@ impl AppOrchestrator {
                 }
             }
         }
-
-        let will_polish_dictation = mode == SessionMode::Dictate
-            && cfg.llm.polish_dictation
-            && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
 
         // In normal dictation mode (no LLM polish), release key capture and close HUD immediately.
         // In Edit / Polishing modes, avoid an intermediate emit_hud() that flickers the waveform
@@ -1300,14 +1392,15 @@ impl AppOrchestrator {
 
                     let req = EditRequest {
                         selected_text: final_transcript.clone(),
-                        instruction: "元の入力内容や語順・話し言葉の雰囲気をそのまま維持しつつ、明らかな音声認識ミス・誤変換の修正と、意味を変えない自然な句読点・記号の調整だけを行ってください。接続詞を補ったり、別の意図のまとまりを読点（、）で無理に一文へ繋いだりせず、不完全な文でも意味の切れ目では句点（。）で区切って構いません。".to_string(),
+                        instruction: crate::llm::POLISH_INSTRUCTION.to_string(),
                         system_prompt: cfg.llm.polish_system_prompt.clone(),
-                        temperature: 0.1,
+                        temperature: 0.0,
                         reasoning: cfg.llm.polish_reasoning,
                         reasoning_budget_tokens: cfg.llm.reasoning_budget_tokens,
                         context_before: ctx_before,
                         context_after: ctx_after,
                         history: Vec::new(),
+                        instruction_first: true,
                         cancel: Arc::clone(&cancel),
                     };
 
@@ -1436,6 +1529,7 @@ impl AppOrchestrator {
                     context_before: ctx_before,
                     context_after: ctx_after,
                     history: history.clone(),
+                    instruction_first: false,
                     cancel: Arc::clone(&cancel),
                 };
 

@@ -211,6 +211,10 @@ unsafe impl Sync for MetalContext {}
 
 impl MetalContext {
     pub fn new() -> Result<Self> {
+        Self::with_source(KERNEL_SOURCE)
+    }
+
+    pub fn with_source(source: &str) -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice()
             .context("No Apple Metal GPU device available")?;
         let queue = device
@@ -221,10 +225,10 @@ impl MetalContext {
         opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
         opts.setMathMode(MTLMathMode::Fast);
 
-        let src = NSString::from_str(KERNEL_SOURCE);
+        let src = NSString::from_str(source);
         let library = device
             .newLibraryWithSource_options_error(&src, Some(&opts))
-            .map_err(|e| anyhow::anyhow!("Failed to compile Metal 4.0 ASR kernels: {e:?}"))?;
+            .map_err(|e| anyhow::anyhow!("Failed to compile Metal 4.0 kernels: {e:?}"))?;
 
         Ok(Self {
             device,
