@@ -108,7 +108,12 @@ export async function cancelEdit(): Promise<void> {
   await invoke("cancel_edit");
 }
 
-export async function resizeOverlay(height: number): Promise<void> {
+export async function updateOverlayCardRect(
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("resize_overlay", { height });
+  await invoke("update_overlay_card_rect", { left, top, width, height });
 }

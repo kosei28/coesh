@@ -16,8 +16,8 @@
       {
         "label": "overlay",
         "title": "Koe",
-        "width": 512,
-        "height": 96,
+        "width": 584,
+        "height": 440,
         "resizable": false,
         "fullscreen": false,
         "decorations": false,

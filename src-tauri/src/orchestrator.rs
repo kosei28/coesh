@@ -828,12 +828,13 @@ impl AppOrchestrator {
             && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
 
         // In normal dictation mode (no LLM polish), release key capture and close HUD immediately.
+        // In Edit / Polishing modes, avoid an intermediate emit_hud() that flickers the waveform
+        // right before the atomic transition into Editing / Polishing.
         if mode == SessionMode::Dictate && !will_polish_dictation {
             self.key_intercept.store(INTERCEPT_NONE, Ordering::Release);
             self.hide_overlay_now();
         } else {
             self.hud.write().audio_level = 0.0;
-            self.emit_hud();
         }
 
         drop(commit_tx);
@@ -1037,6 +1038,7 @@ impl AppOrchestrator {
                 {
                     let mut hud = self.hud.write();
                     hud.phase = HudPhase::Editing;
+                    hud.audio_level = 0.0;
                     hud.committed_text = final_transcript.clone();
                     hud.provisional_text.clear();
                     hud.llm_output.clear();

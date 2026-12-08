@@ -9,7 +9,7 @@ pub mod tray;
 
 use crate::config::{config_path, load_or_create_config, AppConfig};
 use crate::macos::hotkey::{spawn_hotkey_listener, HotkeyEvent};
-use crate::macos::overlay::{configure_non_activating_overlay, resize_overlay_height};
+use crate::macos::overlay::{configure_non_activating_overlay, set_overlay_card_rect};
 use crate::macos::permissions::{request_permissions, PermissionStatus};
 use crate::models::SetupState;
 use crate::orchestrator::{AppOrchestrator, HudState, SystemStatus};
@@ -62,9 +62,15 @@ async fn cancel_edit(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn resize_overlay(app: tauri::AppHandle, height: f64) {
+fn update_overlay_card_rect(
+    app: tauri::AppHandle,
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+) {
     if let Some(win) = app.get_webview_window("overlay") {
-        resize_overlay_height(&win, height);
+        set_overlay_card_rect(&win, left, top, width, height);
     }
 }
 
@@ -215,7 +221,7 @@ pub fn run() {
             dismiss_setup,
             confirm_edit,
             cancel_edit,
-            resize_overlay,
+            update_overlay_card_rect,
             get_config,
             update_config,
             get_system_status,

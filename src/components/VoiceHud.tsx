@@ -3,9 +3,16 @@ import {
   ProgressIndicator,
   ProgressTrack,
 } from "@ui-sdk/solid/progress";
-import { createEffect, createMemo, Match, Show, Switch } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  Match,
+  Show,
+  Switch,
+} from "solid-js";
 import { css } from "../../styled-system/css";
-import { resizeOverlay } from "../lib/tauri.ts";
+import { updateOverlayCardRect } from "../lib/tauri.ts";
 import type { HudState } from "../types/hud.ts";
 import { WaveformMeter } from "./WaveformMeter.tsx";
 
@@ -14,48 +21,60 @@ interface VoiceHudProps {
 }
 
 export function VoiceHud(props: VoiceHudProps) {
-  let cardEl: HTMLElement | undefined;
+  const [cardEl, setCardEl] = createSignal<HTMLElement | undefined>(undefined);
   let transcriptEl: HTMLDivElement | undefined;
+  let lastSentRect = "";
 
   const isEdit = createMemo(() => props.state.mode === "edit");
   const isBusy = createMemo(
     () => props.state.phase === "editing" || props.state.phase === "polishing",
   );
 
-  // Sync the native NSWindow frame tightly to the card's exact rendered height so macOS
-  // draws an unclipped native shadow outside the card where mouse events pass through.
-  const syncWindowHeight = () => {
-    if (!cardEl || !props.state.visible) return;
-    const h = Math.ceil(cardEl.getBoundingClientRect().height);
-    if (h > 0) {
-      void resizeOverlay(h);
+  // Report the card's exact bounding rect to Rust for card-only mouse capture
+  // (transparent shadow & upper margins pass clicks through; the NSWindow never resizes).
+  const syncCardHitRect = (el: HTMLElement | undefined) => {
+    if (!el || !props.state.visible) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const key = `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)}`;
+    if (key !== lastSentRect) {
+      lastSentRect = key;
+      void updateOverlayCardRect(rect.left, rect.top, rect.width, rect.height);
     }
   };
 
+  // Attach a single ResizeObserver whenever the HUD card is visible and mounted.
+  createEffect(
+    () => [props.state.visible, cardEl()] as const,
+    ([visible, el]) => {
+      if (!visible) {
+        lastSentRect = "";
+        return;
+      }
+      if (!el) return;
+      syncCardHitRect(el);
+      const rafId = requestAnimationFrame(() => syncCardHitRect(el));
+      const observer = new ResizeObserver(() => syncCardHitRect(el));
+      observer.observe(el);
+      return () => {
+        cancelAnimationFrame(rafId);
+        observer.disconnect();
+      };
+    },
+  );
+
+  // Auto-scroll transcript container smoothly on new text without touching ResizeObserver.
   createEffect(
     () => [
       props.state.visible,
-      props.state.phase,
-      props.state.mode,
       props.state.committedText,
       props.state.provisionalText,
-      props.state.selectedText,
       props.state.llmOutput,
-      props.state.errorMessage,
     ],
     () => {
       if (transcriptEl) {
         transcriptEl.scrollTop = transcriptEl.scrollHeight;
       }
-      if (!props.state.visible || !cardEl) return;
-      syncWindowHeight();
-      const rafId = requestAnimationFrame(() => syncWindowHeight());
-      const observer = new ResizeObserver(() => syncWindowHeight());
-      observer.observe(cardEl);
-      return () => {
-        cancelAnimationFrame(rafId);
-        observer.disconnect();
-      };
     },
   );
 
@@ -89,10 +108,20 @@ export function VoiceHud(props: VoiceHudProps) {
     }
   });
 
-  const truncatedSelection = createMemo(() => {
-    const raw = props.state.selectedText?.replace(/\s+/g, " ").trim() ?? "";
-    if (raw.length <= 64) return raw;
-    return `${raw.slice(0, 64)}…`;
+  // Single persistent context line in AI Edit mode so switching listening -> editing -> reviewing
+  // never unmounts/remounts a row or jumps the window height:
+  // - listening: shows truncated target selection
+  // - editing / reviewing: shows the spoken edit instruction above the edited result
+  const editSubline = createMemo(() => {
+    if (!isEdit()) return "";
+    if (props.state.phase === "listening") {
+      const raw = props.state.selectedText?.replace(/\s+/g, " ").trim() ?? "";
+      return raw.length <= 64 ? raw : `${raw.slice(0, 64)}…`;
+    }
+    if (props.state.phase === "editing" || props.state.phase === "reviewing") {
+      return props.state.committedText.replace(/\s+/g, " ").trim();
+    }
+    return "";
   });
 
   return (
@@ -103,22 +132,24 @@ export function VoiceHud(props: VoiceHudProps) {
         class={css({
           width: "100%",
           height: "100%",
+          padding: "32px 36px 44px",
           display: "flex",
           alignItems: "flex-end",
           justifyContent: "center",
         })}
       >
         <section
-          ref={cardEl}
+          ref={setCardEl}
           class={css({
-            width: "100%",
+            width: "512px",
             borderRadius: "hud",
             bg: "surface.hud",
             borderWidth: "1px",
             borderStyle: "solid",
             borderColor: "surface.hudBorder",
             backdropFilter: "blur(28px) saturate(180%)",
-            boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.1)",
+            boxShadow:
+              "0 14px 30px -6px rgba(0, 0, 0, 0.36), 0 4px 10px -2px rgba(0, 0, 0, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.10)",
             padding: "13px 16px",
             display: "flex",
             flexDirection: "column",
@@ -218,14 +249,8 @@ export function VoiceHud(props: VoiceHudProps) {
             </Switch>
           </header>
 
-          {/* Subtle target text reference only while speaking an edit instruction (no box, no left border) */}
-          <Show
-            when={
-              isEdit() &&
-              props.state.phase === "listening" &&
-              truncatedSelection().length > 0
-            }
-          >
+          {/* Persistent single-line context strip in AI Edit (selection while listening, instruction while editing/reviewing) */}
+          <Show when={editSubline().length > 0}>
             <div
               class={css({
                 fontSize: "11.5px",
@@ -236,7 +261,7 @@ export function VoiceHud(props: VoiceHudProps) {
                 textOverflow: "ellipsis",
               })}
             >
-              {truncatedSelection()}
+              {editSubline()}
             </div>
           </Show>
 
@@ -245,7 +270,7 @@ export function VoiceHud(props: VoiceHudProps) {
             ref={transcriptEl}
             class={css({
               minHeight: "26px",
-              maxHeight: "148px",
+              maxHeight: "280px",
               overflowY: "auto",
               fontSize: "14.5px",
               lineHeight: "1.6",
@@ -270,11 +295,29 @@ export function VoiceHud(props: VoiceHudProps) {
                 </div>
               </Match>
 
+              {/* Keep AI Edit editing/reviewing in a single stable branch even before token #1 arrives */}
               <Match
                 when={
-                  (props.state.phase === "polishing" ||
-                    props.state.phase === "editing" ||
-                    props.state.phase === "reviewing") &&
+                  isEdit() &&
+                  (props.state.phase === "editing" ||
+                    props.state.phase === "reviewing")
+                }
+              >
+                <Show
+                  when={props.state.llmOutput.length > 0}
+                  fallback={
+                    <span class={css({ color: "fg.subtle", fontSize: "13.5px" })}>
+                      …
+                    </span>
+                  }
+                >
+                  <span>{props.state.llmOutput}</span>
+                </Show>
+              </Match>
+
+              <Match
+                when={
+                  props.state.phase === "polishing" &&
                   props.state.llmOutput.length > 0
                 }
               >
