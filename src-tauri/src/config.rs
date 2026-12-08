@@ -212,8 +212,38 @@ pub struct LlmConfig {
     pub api_key: Option<String>,
     /// Generation temperature.
     pub temperature: f32,
+    /// Enable LLM internal reasoning / thinking tokens (default `false` for fast, clean edits).
+    /// Even when `true`, reasoning traces are stripped from the HUD and final pasted text.
+    #[serde(default)]
+    pub reasoning: bool,
+    /// Optional post-processing on dictation commit: use the LLM (without reasoning) to adjust
+    /// punctuation and obvious ASR mis-conversions while preserving spoken style & original wording.
+    #[serde(default = "default_true")]
+    pub polish_dictation: bool,
     /// System prompt used when editing selected text with voice instructions.
     pub edit_system_prompt: String,
+    /// System prompt used when `polish_dictation` is enabled.
+    #[serde(default = "default_polish_system_prompt")]
+    pub polish_system_prompt: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_polish_system_prompt() -> String {
+    concat!(
+        "You are a minimal speech-to-text transcript proofreader.\n",
+        "Fix ONLY:\n",
+        "1. Natural punctuation (e.g. 、 and 。 in Japanese) where helpful for readability.\n",
+        "2. Obvious speech-recognition mis-conversions or homophone errors (such as wrong kanji or katakana for technical terms).\n\n",
+        "STRICT RULES:\n",
+        "- Keep the original wording, spoken/colloquial style (口語), casual expressions, sentence endings, and even imperfect/broken spoken grammar as-is.\n",
+        "- Do NOT rewrite into polite/formal style, do NOT paraphrase, do NOT summarize, and do NOT add or omit content.\n",
+        "- Preserve the original language.\n",
+        "- Output ONLY the adjusted text — no explanations, no quotes, and no markdown code fences."
+    )
+    .to_string()
 }
 
 impl Default for LlmConfig {
@@ -226,6 +256,8 @@ impl Default for LlmConfig {
             endpoint: "http://127.0.0.1:11434".to_string(),
             api_key: None,
             temperature: 0.2,
+            reasoning: false,
+            polish_dictation: true,
             edit_system_prompt: concat!(
                 "You are a precise inline text editor inside a macOS dictation app.\n",
                 "The user selected some text and spoke an editing instruction.\n",
@@ -235,6 +267,7 @@ impl Default for LlmConfig {
                 "instruction explicitly asks to change them."
             )
             .to_string(),
+            polish_system_prompt: default_polish_system_prompt(),
         }
     }
 }

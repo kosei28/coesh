@@ -1,4 +1,11 @@
-export type HudPhase = "idle" | "listening" | "editing" | "done" | "error";
+export type HudPhase =
+  | "idle"
+  | "listening"
+  | "polishing"
+  | "editing"
+  | "reviewing"
+  | "done"
+  | "error";
 
 export type SessionMode = "dictate" | "edit";
 

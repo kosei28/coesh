@@ -1,8 +1,8 @@
 use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use crate::llm::{
-    build_edit_user_prompt, clean_llm_replacement, EditRequest, EditResult, LlmProvider,
-    TokenCallback,
+    build_edit_user_prompt, build_followup_user_prompt, clean_llm_replacement, EditRequest,
+    EditResult, LlmProvider, TokenCallback,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -38,13 +38,13 @@ struct ChatReq<'a> {
     model: &'a str,
     stream: bool,
     temperature: f32,
-    messages: Vec<ChatMsg<'a>>,
+    messages: Vec<ChatMsg>,
 }
 
 #[derive(Debug, Serialize)]
-struct ChatMsg<'a> {
-    role: &'a str,
-    content: &'a str,
+struct ChatMsg {
+    role: &'static str,
+    content: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,21 +121,41 @@ impl LlmProvider for OpenAiCompatLlmProvider {
             format!("{}/v1/chat/completions", self.endpoint)
         };
 
-        let user_prompt = build_edit_user_prompt(&req.selected_text, &req.instruction);
+        let mut messages = vec![ChatMsg {
+            role: "system",
+            content: req.system_prompt.clone(),
+        }];
+        if req.history.is_empty() {
+            messages.push(ChatMsg {
+                role: "user",
+                content: build_edit_user_prompt(&req.selected_text, &req.instruction),
+            });
+        } else {
+            for (idx, turn) in req.history.iter().enumerate() {
+                let user_msg = if idx == 0 {
+                    build_edit_user_prompt(&req.selected_text, &turn.instruction)
+                } else {
+                    build_followup_user_prompt(&turn.instruction)
+                };
+                messages.push(ChatMsg {
+                    role: "user",
+                    content: user_msg,
+                });
+                messages.push(ChatMsg {
+                    role: "assistant",
+                    content: turn.result.clone(),
+                });
+            }
+            messages.push(ChatMsg {
+                role: "user",
+                content: build_followup_user_prompt(&req.instruction),
+            });
+        }
         let payload = ChatReq {
             model: &self.model,
             stream: true,
             temperature: req.temperature,
-            messages: vec![
-                ChatMsg {
-                    role: "system",
-                    content: &req.system_prompt,
-                },
-                ChatMsg {
-                    role: "user",
-                    content: &user_prompt,
-                },
-            ],
+            messages,
         };
 
         let mut http_req = self.client.post(&url).json(&payload);

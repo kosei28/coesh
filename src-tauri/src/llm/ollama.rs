@@ -1,8 +1,8 @@
 use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use crate::llm::{
-    build_edit_user_prompt, clean_llm_replacement, EditRequest, EditResult, LlmProvider,
-    TokenCallback,
+    build_edit_user_prompt, build_followup_user_prompt, clean_llm_replacement, EditRequest,
+    EditResult, LlmProvider, TokenCallback,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -45,14 +45,14 @@ struct OllamaChatRequest<'a> {
     model: &'a str,
     stream: bool,
     think: bool,
-    messages: Vec<OllamaMessage<'a>>,
+    messages: Vec<OllamaMessage>,
     options: OllamaOptions,
 }
 
 #[derive(Debug, Serialize)]
-struct OllamaMessage<'a> {
-    role: &'a str,
-    content: &'a str,
+struct OllamaMessage {
+    role: &'static str,
+    content: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,23 +146,42 @@ impl LlmProvider for OllamaLlmProvider {
         on_delta: TokenCallback,
     ) -> anyhow::Result<EditResult> {
         let url = format!("{}/api/chat", self.endpoint);
-        let user_prompt = build_edit_user_prompt(&req.selected_text, &req.instruction);
+        let mut messages = vec![OllamaMessage {
+            role: "system",
+            content: req.system_prompt.clone(),
+        }];
+        if req.history.is_empty() {
+            messages.push(OllamaMessage {
+                role: "user",
+                content: build_edit_user_prompt(&req.selected_text, &req.instruction),
+            });
+        } else {
+            for (idx, turn) in req.history.iter().enumerate() {
+                let user_msg = if idx == 0 {
+                    build_edit_user_prompt(&req.selected_text, &turn.instruction)
+                } else {
+                    build_followup_user_prompt(&turn.instruction)
+                };
+                messages.push(OllamaMessage {
+                    role: "user",
+                    content: user_msg,
+                });
+                messages.push(OllamaMessage {
+                    role: "assistant",
+                    content: turn.result.clone(),
+                });
+            }
+            messages.push(OllamaMessage {
+                role: "user",
+                content: build_followup_user_prompt(&req.instruction),
+            });
+        }
 
         let payload = OllamaChatRequest {
             model: &self.model,
             stream: true,
-            // Disable reasoning trace for fast, clean inline text replacements in Gemma 4
-            think: false,
-            messages: vec![
-                OllamaMessage {
-                    role: "system",
-                    content: &req.system_prompt,
-                },
-                OllamaMessage {
-                    role: "user",
-                    content: &user_prompt,
-                },
-            ],
+            think: req.reasoning,
+            messages,
             options: OllamaOptions {
                 temperature: req.temperature,
             },

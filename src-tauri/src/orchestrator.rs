@@ -3,8 +3,8 @@ use crate::asr::{
 };
 use crate::audio::capture::AudioCapture;
 use crate::audio::vad::{NaturalSegmenter, SegmentEvent};
-use crate::config::{save_config, AppConfig, ShortcutConfig};
-use crate::llm::{build_llm_provider, EditRequest, LlmProvider};
+use crate::config::{save_config, AppConfig, InputConfig, ShortcutConfig};
+use crate::llm::{build_llm_provider, EditRequest, EditTurn, LlmProvider};
 use crate::macos::hotkey::HotkeyEvent;
 use crate::macos::overlay::{hide_overlay, show_overlay_without_focus};
 use crate::macos::paste::insert_text_into_active_field;
@@ -31,7 +31,9 @@ pub const HUD_EVENT_NAME: &str = "koe:hud-state";
 pub enum HudPhase {
     Idle,
     Listening,
+    Polishing,
     Editing,
+    Reviewing,
     Done,
     Error,
 }
@@ -78,6 +80,14 @@ struct ActiveSession {
     session_task: tauri::async_runtime::JoinHandle<()>,
 }
 
+#[derive(Debug, Clone)]
+struct PendingEditSession {
+    original_text: String,
+    current_draft: String,
+    turns: Vec<EditTurn>,
+    input_cfg: InputConfig,
+}
+
 pub struct AppOrchestrator {
     app: AppHandle,
     config: RwLock<AppConfig>,
@@ -88,6 +98,8 @@ pub struct AppOrchestrator {
     setup: RwLock<SetupState>,
     download_running: AtomicBool,
     active_session: Mutex<Option<ActiveSession>>,
+    pending_edit: parking_lot::Mutex<Option<PendingEditSession>>,
+    review_active: Arc<AtomicBool>,
     session_seq: AtomicU64,
 }
 
@@ -126,8 +138,14 @@ impl AppOrchestrator {
             setup: RwLock::new(setup_state),
             download_running: AtomicBool::new(false),
             active_session: Mutex::new(None),
+            pending_edit: parking_lot::Mutex::new(None),
+            review_active: Arc::new(AtomicBool::new(false)),
             session_seq: AtomicU64::new(0),
         })
+    }
+
+    pub fn review_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.review_active)
     }
 
     pub fn current_config(&self) -> AppConfig {
@@ -189,11 +207,19 @@ impl AppOrchestrator {
                     }
                     orch.emit_setup();
 
-                    // Preload the lightweight ASR model right away so dictation is instant
+                    // Preload ASR immediately, then warm up LLM in the background
                     let asr = orch.asr.read().clone();
                     if let Err(err) = asr.preload().await {
                         warn!("ASR preload warning after download: {err}");
                     }
+                    let llm = orch.llm.read().clone();
+                    let orch_llm = Arc::clone(&orch);
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(err) = llm.preload().await {
+                            warn!("LLM preload warning after download: {err}");
+                        }
+                        let _ = orch_llm.system_status().await;
+                    });
 
                     let _ = orch.system_status().await;
                     {
@@ -320,6 +346,8 @@ impl AppOrchestrator {
                 match ev {
                     HotkeyEvent::Pressed => orch.on_hotkey_pressed().await,
                     HotkeyEvent::Released => orch.on_hotkey_released().await,
+                    HotkeyEvent::ConfirmEdit => orch.on_confirm_edit().await,
+                    HotkeyEvent::CancelEdit => orch.on_cancel_edit(),
                 }
             }
         });
@@ -337,6 +365,10 @@ impl AppOrchestrator {
                 let asr = orch_boot.asr.read().clone();
                 if let Err(err) = asr.preload().await {
                     warn!("Background ASR preload failed: {err}");
+                }
+                let llm = orch_boot.llm.read().clone();
+                if let Err(err) = llm.preload().await {
+                    warn!("Background LLM preload failed: {err}");
                 }
                 let _ = orch_boot.system_status().await;
             }
@@ -367,22 +399,37 @@ impl AppOrchestrator {
             return;
         }
 
-        let input_cfg = cfg.input.clone();
-        let selected_text = tokio::task::spawn_blocking(move || get_selected_text(&input_cfg))
-            .await
-            .ok()
-            .flatten();
+        // If we already have an AI edit in Reviewing state, pressing the shortcut again
+        // starts an iterative follow-up edit on the current draft (without re-reading selection).
+        let existing_edit = self.pending_edit.lock().take();
+        self.review_active.store(false, Ordering::Release);
 
-        let mode = if selected_text.is_some() {
-            SessionMode::Edit
+        let (mode, selected_text, hud_preview_selection) = if let Some(ref pending) = existing_edit
+        {
+            (
+                SessionMode::Edit,
+                Some(pending.original_text.clone()),
+                Some(pending.current_draft.clone()),
+            )
         } else {
-            SessionMode::Dictate
+            let input_cfg = cfg.input.clone();
+            let sel = tokio::task::spawn_blocking(move || get_selected_text(&input_cfg))
+                .await
+                .ok()
+                .flatten();
+            let m = if sel.is_some() {
+                SessionMode::Edit
+            } else {
+                SessionMode::Dictate
+            };
+            (m, sel.clone(), sel)
         };
 
         info!(
             seq,
             ?mode,
             has_selection = selected_text.is_some(),
+            is_followup = existing_edit.is_some(),
             "Push-to-talk started"
         );
 
@@ -390,6 +437,9 @@ impl AppOrchestrator {
         let capture = match AudioCapture::start(audio_tx) {
             Ok(cap) => cap,
             Err(err) => {
+                if let Some(pending) = existing_edit {
+                    *self.pending_edit.lock() = Some(pending);
+                }
                 error!("Failed to start microphone capture: {err}");
                 self.show_error(seq, format!("Microphone error: {err}"));
                 return;
@@ -404,7 +454,7 @@ impl AppOrchestrator {
             hud.audio_level = 0.0;
             hud.committed_text.clear();
             hud.provisional_text.clear();
-            hud.selected_text = selected_text.clone();
+            hud.selected_text = hud_preview_selection;
             hud.llm_output.clear();
             hud.error_message = None;
         }
@@ -414,7 +464,7 @@ impl AppOrchestrator {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let orch = Arc::clone(self);
         let session_task = tauri::async_runtime::spawn(async move {
-            orch.run_session(seq, mode, selected_text, cfg, audio_rx, stop_rx)
+            orch.run_session(seq, mode, selected_text, existing_edit, cfg, audio_rx, stop_rx)
                 .await;
         });
 
@@ -423,6 +473,36 @@ impl AppOrchestrator {
             stop_tx,
             session_task,
         });
+    }
+
+    async fn on_confirm_edit(self: &Arc<Self>) {
+        self.review_active.store(false, Ordering::Release);
+        let pending = self.pending_edit.lock().take();
+        let Some(session) = pending else {
+            return;
+        };
+        let seq = self.session_seq.load(Ordering::SeqCst);
+        info!(
+            draft_len = session.current_draft.len(),
+            turns = session.turns.len(),
+            "Confirming AI edit (Enter)"
+        );
+        self.hide_overlay_now();
+        if let Err(err) =
+            insert_text_into_active_field(&session.current_draft, &session.input_cfg).await
+        {
+            error!("Failed to replace selected text on confirm: {err}");
+            self.show_error(seq, format!("Replace failed: {err}"));
+        }
+    }
+
+    fn on_cancel_edit(&self) {
+        self.review_active.store(false, Ordering::Release);
+        let had_pending = self.pending_edit.lock().take().is_some();
+        if had_pending {
+            info!("Cancelled AI edit (Escape)");
+        }
+        self.hide_overlay_now();
     }
 
     async fn on_hotkey_released(self: &Arc<Self>) {
@@ -450,6 +530,7 @@ impl AppOrchestrator {
         seq: u64,
         mode: SessionMode,
         selected_text: Option<String>,
+        existing_edit: Option<PendingEditSession>,
         cfg: AppConfig,
         mut audio_rx: mpsc::UnboundedReceiver<Vec<f32>>,
         mut stop_rx: oneshot::Receiver<()>,
@@ -464,7 +545,7 @@ impl AppOrchestrator {
         let released = Arc::new(AtomicBool::new(false));
         let latest_provisional_audio = Arc::new(parking_lot::Mutex::new(None::<Vec<f32>>));
 
-        let (commit_tx, mut commit_rx) = mpsc::unbounded_channel::<Vec<f32>>();
+        let (commit_tx, mut commit_rx) = mpsc::unbounded_channel::<(usize, Vec<f32>)>();
 
         let commit_worker = {
             let orch = Arc::clone(&self);
@@ -478,15 +559,19 @@ impl AppOrchestrator {
             };
             tauri::async_runtime::spawn(async move {
                 let mut first_error: Option<String> = None;
-                while let Some(samples) = commit_rx.recv().await {
-                    info!(samples = samples.len(), "Transcribing checkpoint segment");
+                while let Some((chunk_idx, samples)) = commit_rx.recv().await {
+                    info!(chunk_idx, samples = samples.len(), "Transcribing checkpoint segment");
                     match asr.transcribe_samples(&samples, &opts).await {
                         Ok(res) => {
-                            info!(text = %res.text, "ASR checkpoint result");
+                            info!(chunk_idx, text = %res.text, "ASR checkpoint result");
                             if !res.text.is_empty() {
                                 let merged = {
                                     let mut segs = committed_segments.lock().await;
-                                    segs.push(res.text);
+                                    if chunk_idx < segs.len() {
+                                        segs[chunk_idx] = res.text;
+                                    } else {
+                                        segs.push(res.text);
+                                    }
                                     join_transcript_segments(&segs)
                                 };
                                 if !released_ref.load(Ordering::Acquire) {
@@ -526,7 +611,17 @@ impl AppOrchestrator {
                         for ev in segmenter.push_samples(&samples) {
                             if let SegmentEvent::Committed(seg) = ev {
                                 segment_epoch.fetch_add(1, Ordering::SeqCst);
-                                let _ = commit_tx.send(seg);
+                                let optimistic = {
+                                    let mut hud = self.hud.write();
+                                    std::mem::take(&mut hud.provisional_text)
+                                };
+                                let chunk_idx = {
+                                    let mut segs = committed_segments.lock().await;
+                                    let idx = segs.len();
+                                    segs.push(optimistic);
+                                    idx
+                                };
+                                let _ = commit_tx.send((chunk_idx, seg));
                             }
                         }
                     }
@@ -599,15 +694,35 @@ impl AppOrchestrator {
                                 }
                             }
                             SegmentEvent::Committed(seg_samples) => {
+                                // Optimistically promote current live text into `committed_text`
+                                // BEFORE clearing `provisional_text`, so the 35s checkpoint never
+                                // flashes blank while `commit_worker` refines the chunk in place.
                                 segment_epoch.fetch_add(1, Ordering::SeqCst);
                                 latest_provisional_audio.lock().take();
-                                self.hud.write().provisional_text.clear();
+                                let optimistic = self.hud.read().provisional_text.clone();
+                                let (chunk_idx, merged) = {
+                                    let mut segs = committed_segments.lock().await;
+                                    let idx = segs.len();
+                                    segs.push(optimistic);
+                                    (idx, join_transcript_segments(&segs))
+                                };
+                                {
+                                    let mut hud = self.hud.write();
+                                    hud.committed_text = merged;
+                                    hud.provisional_text.clear();
+                                }
                                 self.emit_hud();
-                                let _ = commit_tx.send(seg_samples);
+                                let _ = commit_tx.send((chunk_idx, seg_samples));
                             }
                             SegmentEvent::Final(seg_samples) => {
                                 segment_epoch.fetch_add(1, Ordering::SeqCst);
-                                let _ = commit_tx.send(seg_samples);
+                                let chunk_idx = {
+                                    let mut segs = committed_segments.lock().await;
+                                    let idx = segs.len();
+                                    segs.push(String::new());
+                                    idx
+                                };
+                                let _ = commit_tx.send((chunk_idx, seg_samples));
                             }
                         }
                     }
@@ -617,9 +732,12 @@ impl AppOrchestrator {
 
         // Snapshot already-recognized live text immediately upon shortcut release.
         let live_provisional = self.hud.read().provisional_text.clone();
+        let will_polish_dictation = mode == SessionMode::Dictate
+            && cfg.llm.polish_dictation
+            && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
 
-        // In dictation mode, close the floating HUD immediately on release (no "確定中" phase).
-        if mode == SessionMode::Dictate {
+        // In normal dictation mode (no LLM polish), close the floating HUD immediately on release.
+        if mode == SessionMode::Dictate && !will_polish_dictation {
             self.hide_overlay_now();
         } else {
             self.hud.write().audio_level = 0.0;
@@ -676,6 +794,29 @@ impl AppOrchestrator {
         if final_transcript.is_empty() {
             if let Some(err_msg) = asr_error {
                 self.show_error(seq, err_msg);
+            } else if let Some(pending) = existing_edit {
+                // Follow-up released without speaking: restore previous draft in Reviewing state
+                let last_inst = pending
+                    .turns
+                    .last()
+                    .map(|t| t.instruction.clone())
+                    .unwrap_or_default();
+                let draft = pending.current_draft.clone();
+                let original = pending.original_text.clone();
+                *self.pending_edit.lock() = Some(pending);
+                self.review_active.store(true, Ordering::Release);
+                {
+                    let mut hud = self.hud.write();
+                    hud.visible = true;
+                    hud.mode = SessionMode::Edit;
+                    hud.phase = HudPhase::Reviewing;
+                    hud.committed_text = last_inst;
+                    hud.provisional_text.clear();
+                    hud.selected_text = Some(original);
+                    hud.llm_output = draft;
+                }
+                self.show_overlay();
+                self.emit_hud();
             } else {
                 self.hide_overlay_now();
             }
@@ -684,8 +825,51 @@ impl AppOrchestrator {
 
         match mode {
             SessionMode::Dictate => {
-                if let Err(err) = insert_text_into_active_field(&final_transcript, &cfg.input).await
-                {
+                let text_to_insert = if will_polish_dictation {
+                    {
+                        let mut hud = self.hud.write();
+                        hud.visible = true;
+                        hud.phase = HudPhase::Polishing;
+                        hud.committed_text = final_transcript.clone();
+                        hud.provisional_text.clear();
+                        hud.llm_output.clear();
+                    }
+                    self.show_overlay();
+                    self.emit_hud();
+
+                    let req = EditRequest {
+                        selected_text: final_transcript.clone(),
+                        instruction: "句読点と明らかな音声認識の誤変換だけを自然に整えてください。元の文体・口語表現・崩れた文法や言い回しはそのまま維持してください。".to_string(),
+                        system_prompt: cfg.llm.polish_system_prompt.clone(),
+                        temperature: 0.1,
+                        reasoning: false,
+                        history: Vec::new(),
+                    };
+
+                    let orch_stream = Arc::clone(&self);
+                    let on_delta = Arc::new(move |delta: &str| {
+                        {
+                            let mut hud = orch_stream.hud.write();
+                            hud.llm_output.push_str(delta);
+                        }
+                        orch_stream.emit_hud();
+                    });
+
+                    let polished = match llm.edit_text_stream(&req, on_delta).await {
+                        Ok(res) if !res.replacement_text.trim().is_empty() => res.replacement_text,
+                        Ok(_) => final_transcript,
+                        Err(err) => {
+                            warn!("Dictation polish failed, using raw ASR transcript: {err}");
+                            final_transcript
+                        }
+                    };
+                    self.hide_overlay_now();
+                    polished
+                } else {
+                    final_transcript
+                };
+
+                if let Err(err) = insert_text_into_active_field(&text_to_insert, &cfg.input).await {
                     error!("Failed to insert dictated text: {err}");
                     self.show_error(seq, format!("Insert failed: {err}"));
                 }
@@ -701,7 +885,11 @@ impl AppOrchestrator {
                     return;
                 }
 
-                let original = selected_text.unwrap_or_default();
+                let (original, mut history) = match existing_edit {
+                    Some(prev) => (prev.original_text, prev.turns),
+                    None => (selected_text.unwrap_or_default(), Vec::new()),
+                };
+
                 {
                     let mut hud = self.hud.write();
                     hud.phase = HudPhase::Editing;
@@ -712,10 +900,12 @@ impl AppOrchestrator {
                 self.emit_hud();
 
                 let req = EditRequest {
-                    selected_text: original,
-                    instruction: final_transcript,
+                    selected_text: original.clone(),
+                    instruction: final_transcript.clone(),
                     system_prompt: cfg.llm.edit_system_prompt.clone(),
                     temperature: cfg.llm.temperature,
+                    reasoning: cfg.llm.reasoning,
+                    history: history.clone(),
                 };
 
                 let orch_stream = Arc::clone(&self);
@@ -733,15 +923,28 @@ impl AppOrchestrator {
                             self.show_error(seq, "LLM returned empty replacement text".to_string());
                             return;
                         }
-                        self.hide_overlay_now();
-
-                        if let Err(err) =
-                            insert_text_into_active_field(&edit_res.replacement_text, &cfg.input)
-                                .await
+                        history.push(EditTurn {
+                            instruction: final_transcript,
+                            result: edit_res.replacement_text.clone(),
+                        });
+                        *self.pending_edit.lock() = Some(PendingEditSession {
+                            original_text: original.clone(),
+                            current_draft: edit_res.replacement_text.clone(),
+                            turns: history,
+                            input_cfg: cfg.input.clone(),
+                        });
+                        self.review_active.store(true, Ordering::Release);
                         {
-                            error!("Failed to replace selected text: {err}");
-                            self.show_error(seq, format!("Replace failed: {err}"));
+                            let mut hud = self.hud.write();
+                            hud.visible = true;
+                            hud.mode = SessionMode::Edit;
+                            hud.phase = HudPhase::Reviewing;
+                            hud.selected_text = Some(original);
+                            hud.llm_output = edit_res.replacement_text;
+                            hud.provisional_text.clear();
                         }
+                        self.show_overlay();
+                        self.emit_hud();
                     }
                     Err(err) => {
                         error!("LLM edit failed: {err}");

@@ -165,7 +165,11 @@ pub fn run() {
             tray::setup_tray(app, Arc::clone(&orchestrator))?;
 
             let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel::<HotkeyEvent>();
-            if let Err(err) = spawn_hotkey_listener(Arc::clone(&shortcut), hotkey_tx) {
+            if let Err(err) = spawn_hotkey_listener(
+                Arc::clone(&shortcut),
+                orchestrator.review_active_flag(),
+                hotkey_tx,
+            ) {
                 warn!("Global hotkey listener could not start yet: {err}");
                 let _ = request_permissions();
             }

@@ -1,8 +1,8 @@
 use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use crate::llm::{
-    build_edit_user_prompt, clean_llm_replacement, EditRequest, EditResult, LlmProvider,
-    TokenCallback,
+    build_edit_user_prompt, build_followup_user_prompt, clean_llm_replacement, EditRequest,
+    EditResult, LlmProvider, TokenCallback,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -39,13 +39,13 @@ struct AnthropicReq<'a> {
     stream: bool,
     temperature: f32,
     system: &'a str,
-    messages: Vec<AnthropicMsg<'a>>,
+    messages: Vec<AnthropicMsg>,
 }
 
 #[derive(Debug, Serialize)]
-struct AnthropicMsg<'a> {
-    role: &'a str,
-    content: &'a str,
+struct AnthropicMsg {
+    role: &'static str,
+    content: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,17 +104,40 @@ impl LlmProvider for AnthropicLlmProvider {
             format!("{}/v1/messages", self.endpoint)
         };
 
-        let user_prompt = build_edit_user_prompt(&req.selected_text, &req.instruction);
+        let mut messages = Vec::new();
+        if req.history.is_empty() {
+            messages.push(AnthropicMsg {
+                role: "user",
+                content: build_edit_user_prompt(&req.selected_text, &req.instruction),
+            });
+        } else {
+            for (idx, turn) in req.history.iter().enumerate() {
+                let user_msg = if idx == 0 {
+                    build_edit_user_prompt(&req.selected_text, &turn.instruction)
+                } else {
+                    build_followup_user_prompt(&turn.instruction)
+                };
+                messages.push(AnthropicMsg {
+                    role: "user",
+                    content: user_msg,
+                });
+                messages.push(AnthropicMsg {
+                    role: "assistant",
+                    content: turn.result.clone(),
+                });
+            }
+            messages.push(AnthropicMsg {
+                role: "user",
+                content: build_followup_user_prompt(&req.instruction),
+            });
+        }
         let payload = AnthropicReq {
             model: &self.model,
             max_tokens: 4096,
             stream: true,
             temperature: req.temperature,
             system: &req.system_prompt,
-            messages: vec![AnthropicMsg {
-                role: "user",
-                content: &user_prompt,
-            }],
+            messages,
         };
 
         let resp = self

@@ -1,5 +1,6 @@
 use crate::config::ShortcutConfig;
 use parking_lot::RwLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -7,21 +8,25 @@ use tokio::sync::mpsc;
 pub enum HotkeyEvent {
     Pressed,
     Released,
+    ConfirmEdit,
+    CancelEdit,
 }
 
 /// Start a global macOS `CGEventTap` listener on a dedicated background thread.
-/// Supports dynamic shortcut updates via `shortcut` without restarting the tap.
+/// Supports dynamic shortcut updates via `shortcut` without restarting the tap,
+/// and intercepts Return / Escape when `review_active` is `true` during AI edit review.
 pub fn spawn_hotkey_listener(
     shortcut: Arc<RwLock<ShortcutConfig>>,
+    review_active: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<HotkeyEvent>,
 ) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        imp::spawn(shortcut, tx)
+        imp::spawn(shortcut, review_active, tx)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (shortcut, tx);
+        let _ = (shortcut, review_active, tx);
         Ok(())
     }
 }
@@ -47,6 +52,7 @@ mod imp {
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
@@ -54,6 +60,13 @@ mod imp {
     const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
     const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
     const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+    // Keycodes for Return (36), Numpad Enter (76), Escape (53)
+    const KEYCODE_RETURN: u16 = 36;
+    const KEYCODE_KP_ENTER: u16 = 76;
+    const KEYCODE_ESCAPE: u16 = 53;
+    // Command | Control | Alternate masks (ignore modified Enter/Escape combos)
+    const NON_SHIFT_MOD_MASK: u64 = 0x0010_0000 | 0x0004_0000 | 0x0008_0000;
 
     // CGEventField::kCGKeyboardEventKeycode = 9
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
@@ -90,8 +103,11 @@ mod imp {
 
     struct TapContext {
         shortcut: Arc<RwLock<ShortcutConfig>>,
+        review_active: Arc<AtomicBool>,
         tx: mpsc::UnboundedSender<HotkeyEvent>,
         is_pressed: AtomicBool,
+        swallow_return_up: AtomicBool,
+        swallow_escape_up: AtomicBool,
         tap_port: std::sync::atomic::AtomicPtr<c_void>,
     }
 
@@ -121,6 +137,37 @@ mod imp {
         let flags = unsafe { CGEventGetFlags(event) };
         let keycode =
             unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
+
+        // Swallow matching KEY_UP for Enter/Escape consumed during AI edit review
+        if event_type == K_CG_EVENT_KEY_UP {
+            if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER)
+                && ctx.swallow_return_up.swap(false, Ordering::AcqRel)
+            {
+                return std::ptr::null_mut();
+            }
+            if keycode == KEYCODE_ESCAPE && ctx.swallow_escape_up.swap(false, Ordering::AcqRel) {
+                return std::ptr::null_mut();
+            }
+        }
+
+        // Intercept plain Return / Escape while AI edit review HUD is open
+        if event_type == K_CG_EVENT_KEY_DOWN
+            && ctx.review_active.load(Ordering::Acquire)
+            && (flags & NON_SHIFT_MOD_MASK) == 0
+        {
+            if keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER {
+                ctx.review_active.store(false, Ordering::SeqCst);
+                ctx.swallow_return_up.store(true, Ordering::Release);
+                let _ = ctx.tx.send(HotkeyEvent::ConfirmEdit);
+                return std::ptr::null_mut();
+            }
+            if keycode == KEYCODE_ESCAPE {
+                ctx.review_active.store(false, Ordering::SeqCst);
+                ctx.swallow_escape_up.store(true, Ordering::Release);
+                let _ = ctx.tx.send(HotkeyEvent::CancelEdit);
+                return std::ptr::null_mut();
+            }
+        }
 
         match shortcut {
             ShortcutConfig::ModifierOnly { modifier } => {
@@ -164,6 +211,7 @@ mod imp {
 
     pub fn spawn(
         shortcut: Arc<RwLock<ShortcutConfig>>,
+        review_active: Arc<AtomicBool>,
         tx: mpsc::UnboundedSender<HotkeyEvent>,
     ) -> anyhow::Result<()> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -173,8 +221,11 @@ mod imp {
             .spawn(move || {
                 let ctx = Box::new(TapContext {
                     shortcut,
+                    review_active,
                     tx,
                     is_pressed: AtomicBool::new(false),
+                    swallow_return_up: AtomicBool::new(false),
+                    swallow_escape_up: AtomicBool::new(false),
                     tap_port: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
                 });
                 let ctx_ptr = Box::into_raw(ctx) as *mut c_void;
@@ -184,14 +235,25 @@ mod imp {
                     | (1u64 << K_CG_EVENT_KEY_UP);
 
                 unsafe {
-                    let port = CGEventTapCreate(
+                    let mut port = CGEventTapCreate(
                         K_CG_HID_EVENT_TAP,
                         K_CG_HEAD_INSERT_EVENT_TAP,
-                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                        K_CG_EVENT_TAP_OPTION_DEFAULT,
                         mask,
                         tap_callback,
                         ctx_ptr,
                     );
+                    if port.is_null() {
+                        warn!("Active CGEventTap unavailable; falling back to ListenOnly tap");
+                        port = CGEventTapCreate(
+                            K_CG_HID_EVENT_TAP,
+                            K_CG_HEAD_INSERT_EVENT_TAP,
+                            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                            mask,
+                            tap_callback,
+                            ctx_ptr,
+                        );
+                    }
 
                     if port.is_null() {
                         let msg = "Failed to create CGEventTap. Grant Input Monitoring & Accessibility permissions in System Settings > Privacy & Security.".to_string();

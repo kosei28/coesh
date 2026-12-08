@@ -1,8 +1,8 @@
 use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use crate::llm::{
-    build_edit_user_prompt, clean_llm_replacement, EditRequest, EditResult, LlmProvider,
-    TokenCallback,
+    build_edit_user_prompt, build_followup_user_prompt, clean_llm_replacement, EditRequest,
+    EditResult, LlmProvider, TokenCallback,
 };
 use crate::models::{is_llm_model_ready, llm_model_path};
 use anyhow::{Context, Result};
@@ -11,7 +11,7 @@ use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -144,22 +144,49 @@ fn load_llama_model(path: &Path) -> Result<LoadedLlama> {
     Ok(LoadedLlama { backend, model })
 }
 
-fn format_chat_prompt(model: &LlamaModel, system_prompt: &str, user_prompt: &str) -> String {
-    if let Ok(tmpl) = model.chat_template(None) {
-        if let (Ok(sys), Ok(usr)) = (
-            LlamaChatMessage::new("system".to_string(), system_prompt.to_string()),
-            LlamaChatMessage::new("user".to_string(), user_prompt.to_string()),
-        ) {
-            if let Ok(rendered) = model.apply_chat_template(&tmpl, &[sys, usr], true) {
-                return rendered;
-            }
+/// Render the exact Google Gemma 4 Canonical Chat Template.
+///
+/// - When `req.reasoning == false`: omits `<|think|>` in the system turn and ends with
+///   `<|turn>model\n`, which is Gemma 4's native non-thinking mode (zero reasoning tokens).
+/// - When `req.reasoning == true`: injects `<|think|>\n` at the top of the system turn; the
+///   resulting `<|channel>thought\n...<channel|>` trace is filtered out before display/paste.
+fn format_gemma4_chat_prompt(req: &EditRequest) -> String {
+    let mut prompt = String::with_capacity(1024);
+
+    prompt.push_str("<|turn>system\n");
+    if req.reasoning {
+        prompt.push_str("<|think|>\n");
+    }
+    prompt.push_str(req.system_prompt.trim());
+    prompt.push_str("<turn|>\n");
+
+    if req.history.is_empty() {
+        let user_prompt = build_edit_user_prompt(&req.selected_text, &req.instruction);
+        prompt.push_str("<|turn>user\n");
+        prompt.push_str(&user_prompt);
+        prompt.push_str("<turn|>\n");
+    } else {
+        for (idx, turn) in req.history.iter().enumerate() {
+            let user_turn = if idx == 0 {
+                build_edit_user_prompt(&req.selected_text, &turn.instruction)
+            } else {
+                build_followup_user_prompt(&turn.instruction)
+            };
+            prompt.push_str("<|turn>user\n");
+            prompt.push_str(&user_turn);
+            prompt.push_str("<turn|>\n");
+            prompt.push_str("<|turn>model\n");
+            prompt.push_str(turn.result.trim());
+            prompt.push_str("<turn|>\n");
         }
+        let latest_user = build_followup_user_prompt(&req.instruction);
+        prompt.push_str("<|turn>user\n");
+        prompt.push_str(&latest_user);
+        prompt.push_str("<turn|>\n");
     }
 
-    // Fallback to standard Gemma 4 turn tags with empty thought block for direct output
-    format!(
-        "<|turn>system\n{system_prompt}<turn|>\n<|turn>user\n{user_prompt}<turn|>\n<|turn>model\n<|thought>\n<thought|>\n"
-    )
+    prompt.push_str("<|turn>model\n");
+    prompt
 }
 
 fn run_llama_edit(
@@ -167,8 +194,7 @@ fn run_llama_edit(
     req: &EditRequest,
     on_delta: &TokenCallback,
 ) -> Result<String> {
-    let user_prompt = build_edit_user_prompt(&req.selected_text, &req.instruction);
-    let prompt = format_chat_prompt(&engine.model, &req.system_prompt, &user_prompt);
+    let prompt = format_gemma4_chat_prompt(req);
 
     let vocab = engine.model.vocab();
     let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
@@ -205,8 +231,7 @@ fn run_llama_edit(
     let max_gen = 2048;
     let mut decoder = encoding_rs::UTF_8.new_decoder();
     let mut full_text = String::new();
-    let mut in_thought = false;
-    let mut pending_stream = String::new();
+    let mut filter = ThoughtStreamFilter::new();
 
     for _ in 0..max_gen {
         let token = sampler.sample(&ctx, batch.n_tokens() - 1);
@@ -216,30 +241,22 @@ fn run_llama_edit(
             break;
         }
 
-        let piece_bytes = vocab.token_to_piece(token, false, None);
+        // Request special tokens (`special = true`) so `<|channel>`, `<channel|>`, `<turn|>`
+        // are emitted explicitly and never leak raw thinking text into the HUD or output.
+        let piece_bytes = vocab.token_to_piece(token, true, None);
         let mut piece = String::with_capacity(piece_bytes.len() * 2);
         let (_res, _read, _had_err) = decoder.decode_to_string(&piece_bytes, &mut piece, false);
 
+        if piece == "<turn|>" || piece == "<eos>" || piece == "<end_of_turn>" {
+            break;
+        }
+
         if !piece.is_empty() {
             full_text.push_str(&piece);
-            pending_stream.push_str(&piece);
-
-            // Suppress `<|thought>...<thought|>` blocks from the live HUD stream
-            if !in_thought && pending_stream.contains("<|thought>") {
-                in_thought = true;
-            }
-            if in_thought {
-                if let Some(end_idx) = pending_stream.find("<thought|>") {
-                    in_thought = false;
-                    let after = pending_stream[end_idx + "<thought|>".len()..].to_string();
-                    pending_stream.clear();
-                    if !after.is_empty() {
-                        on_delta(&after);
-                    }
+            if let Some(clean_chunk) = filter.push(&piece) {
+                if !clean_chunk.is_empty() {
+                    on_delta(&clean_chunk);
                 }
-            } else if !pending_stream.starts_with('<') || pending_stream.len() > 12 {
-                let to_emit = std::mem::take(&mut pending_stream);
-                on_delta(&to_emit);
             }
         }
 
@@ -249,24 +266,156 @@ fn run_llama_edit(
         ctx.decode(&mut batch).context("llama.cpp decode failed")?;
     }
 
-    if !in_thought && !pending_stream.is_empty() {
-        on_delta(&pending_stream);
+    if let Some(tail) = filter.finish() {
+        if !tail.is_empty() {
+            on_delta(&tail);
+        }
     }
 
     Ok(full_text)
 }
 
-fn strip_thought_blocks(raw: &str) -> String {
-    let mut out = raw.to_string();
-    while let Some(start) = out.find("<|thought>") {
-        if let Some(rel_end) = out[start..].find("<thought|>") {
-            let end = start + rel_end + "<thought|>".len();
-            out.replace_range(start..end, "");
-        } else {
-            break;
+const THOUGHT_TAG_PAIRS: [(&str, &str); 3] = [
+    ("<|channel>", "<channel|>"),
+    ("<|thought>", "<thought|>"),
+    ("<think>", "</think>"),
+];
+
+/// Streaming filter that suppresses Gemma 4 `<|channel>thought...<channel|>` (and fallback
+/// `<|thought>...<thought|>` / `<think>...</think>`) blocks from live HUD deltas.
+struct ThoughtStreamFilter {
+    buf: String,
+    active_end_tag: Option<&'static str>,
+    emitted_any: bool,
+}
+
+impl ThoughtStreamFilter {
+    fn new() -> Self {
+        Self {
+            buf: String::new(),
+            active_end_tag: None,
+            emitted_any: false,
         }
     }
-    out.trim().to_string()
+
+    fn push(&mut self, piece: &str) -> Option<String> {
+        self.buf.push_str(piece);
+        let mut out = String::new();
+
+        loop {
+            if let Some(end_tag) = self.active_end_tag {
+                if let Some(end_idx) = self.buf.find(end_tag) {
+                    self.buf.drain(..end_idx + end_tag.len());
+                    self.active_end_tag = None;
+                    // Trim leading newlines immediately after closing a thought block
+                    if !self.emitted_any {
+                        let trimmed_len = self.buf.len() - self.buf.trim_start_matches(['\n', '\r']).len();
+                        if trimmed_len > 0 {
+                            self.buf.drain(..trimmed_len);
+                        }
+                    }
+                    continue;
+                }
+                // Still inside thought block: keep only a small tail in case end_tag spans chunks
+                let keep = end_tag.len();
+                if self.buf.len() > keep * 2 {
+                    let drop_to = self.buf.floor_char_boundary(self.buf.len() - keep);
+                    self.buf.drain(..drop_to);
+                }
+                break;
+            }
+
+            // Not inside a thought block: check if any start tag appears in `self.buf`
+            let earliest = THOUGHT_TAG_PAIRS
+                .iter()
+                .filter_map(|&(start, end)| self.buf.find(start).map(|idx| (idx, start, end)))
+                .min_by_key(|&(idx, _, _)| idx);
+
+            if let Some((idx, start, end)) = earliest {
+                if idx > 0 {
+                    out.push_str(&self.buf[..idx]);
+                }
+                self.buf.drain(..idx + start.len());
+                self.active_end_tag = Some(end);
+                continue;
+            }
+
+            // If buffer ends with a possible prefix of a start tag (starts with '<'), hold that tail
+            if let Some(lt_idx) = self.buf.rfind('<') {
+                let tail = &self.buf[lt_idx..];
+                let maybe_tag_prefix = THOUGHT_TAG_PAIRS
+                    .iter()
+                    .any(|&(start, _)| start.starts_with(tail));
+                if maybe_tag_prefix {
+                    if lt_idx > 0 {
+                        out.push_str(&self.buf[..lt_idx]);
+                        self.buf.drain(..lt_idx);
+                    }
+                    break;
+                }
+            }
+
+            out.push_str(&self.buf);
+            self.buf.clear();
+            break;
+        }
+
+        if !self.emitted_any {
+            let trimmed = out.trim_start_matches(['\n', '\r']);
+            if trimmed.is_empty() {
+                return None;
+            }
+            let result = trimmed.to_string();
+            self.emitted_any = true;
+            Some(result)
+        } else if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.active_end_tag.is_some() || self.buf.is_empty() {
+            self.buf.clear();
+            return None;
+        }
+        let rem = std::mem::take(&mut self.buf);
+        let cleaned = if !self.emitted_any {
+            rem.trim_start_matches(['\n', '\r']).to_string()
+        } else {
+            rem
+        };
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
+}
+
+fn strip_thought_blocks(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for &(start_tag, end_tag) in &THOUGHT_TAG_PAIRS {
+        while let Some(start) = out.find(start_tag) {
+            if let Some(rel_end) = out[start..].find(end_tag) {
+                let end = start + rel_end + end_tag.len();
+                out.replace_range(start..end, "");
+            } else {
+                // Unclosed thought block (e.g. hit max_gen while thinking): drop it
+                out.truncate(start);
+                break;
+            }
+        }
+        // Guard against orphan closing tags (e.g. `...<channel|>answer`)
+        if let Some(end_idx) = out.find(end_tag) {
+            out.drain(..end_idx + end_tag.len());
+        }
+    }
+    out.replace("<turn|>", "")
+        .replace("<eos>", "")
+        .trim()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -275,7 +424,36 @@ mod tests {
 
     #[test]
     fn strips_gemma4_thought_block() {
-        let s = "<|thought>\nThinking...\n<thought|>\nこんにちは、よろしくお願いいたします。";
-        assert_eq!(strip_thought_blocks(s), "こんにちは、よろしくお願いいたします。");
+        let s1 = "<|channel>thought\nThinking Process:\n1. Rewrite politely.\n<channel|>\nこんにちは、よろしくお願いいたします。";
+        assert_eq!(strip_thought_blocks(s1), "こんにちは、よろしくお願いいたします。");
+
+        let s2 = "<|thought>\nThinking...\n<thought|>\nこんにちは、よろしくお願いいたします。";
+        assert_eq!(strip_thought_blocks(s2), "こんにちは、よろしくお願いいたします。");
+
+        // Verify streaming filter never leaks thought tokens
+        let mut filter = ThoughtStreamFilter::new();
+        let mut streamed = String::new();
+        for chunk in [
+            "<|chan",
+            "nel>thought\nLet me think...",
+            "<chan",
+            "nel|>\n",
+            "丁寧な",
+            "表現です。",
+        ] {
+            if let Some(c) = filter.push(chunk) {
+                streamed.push_str(&c);
+            }
+        }
+        if let Some(tail) = filter.finish() {
+            streamed.push_str(&tail);
+        }
+        assert_eq!(streamed, "丁寧な表現です。");
+
+        // Orphan closing tag guard
+        assert_eq!(
+            strip_thought_blocks("Thinking...<channel|>こんにちは。"),
+            "こんにちは。"
+        );
     }
 }

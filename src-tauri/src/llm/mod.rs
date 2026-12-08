@@ -9,11 +9,20 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
+pub struct EditTurn {
+    pub instruction: String,
+    pub result: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct EditRequest {
     pub selected_text: String,
     pub instruction: String,
     pub system_prompt: String,
     pub temperature: f32,
+    pub reasoning: bool,
+    /// Previous follow-up edit turns in the same interactive review session.
+    pub history: Vec<EditTurn>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +69,12 @@ pub fn build_llm_provider(cfg: &LlmConfig) -> Arc<dyn LlmProvider> {
 pub fn build_edit_user_prompt(selected_text: &str, instruction: &str) -> String {
     format!(
         "<selected_text>\n{selected_text}\n</selected_text>\n\n<instruction>\n{instruction}\n</instruction>\n\nOutput ONLY the edited replacement text:"
+    )
+}
+
+pub fn build_followup_user_prompt(instruction: &str) -> String {
+    format!(
+        "<follow_up_instruction>\n{instruction}\n</follow_up_instruction>\n\nApply this follow-up instruction to your previous edited text and output ONLY the updated replacement text:"
     )
 }
 

@@ -17,7 +17,9 @@ export function VoiceHud(props: VoiceHudProps) {
   let transcriptEl: HTMLDivElement | undefined;
 
   const isEdit = createMemo(() => props.state.mode === "edit");
-  const isBusy = createMemo(() => props.state.phase === "editing");
+  const isBusy = createMemo(
+    () => props.state.phase === "editing" || props.state.phase === "polishing",
+  );
 
   // Auto-scroll transcript container to the latest text on long dictations / LLM streams
   createEffect(
@@ -38,8 +40,12 @@ export function VoiceHud(props: VoiceHudProps) {
     switch (props.state.phase) {
       case "listening":
         return isEdit() ? "編集指示を聴き取り中..." : "聴き取り中...";
+      case "polishing":
+        return `${props.state.llmModelLabel} で句読点・変換を調整中...`;
       case "editing":
         return `${props.state.llmModelLabel} で編集中...`;
+      case "reviewing":
+        return "編集完了 — Enter で確定 / Esc で取消";
       case "done":
         return isEdit() ? "選択テキストを置換しました" : "入力欄に挿入しました";
       case "error":
@@ -53,6 +59,7 @@ export function VoiceHud(props: VoiceHudProps) {
     switch (props.state.phase) {
       case "error":
         return "var(--colors-accent-error)";
+      case "reviewing":
       case "done":
         return "var(--colors-accent-success)";
       default:
@@ -289,8 +296,18 @@ export function VoiceHud(props: VoiceHudProps) {
 
               <Match
                 when={
+                  props.state.phase === "polishing" &&
+                  props.state.llmOutput.length > 0
+                }
+              >
+                <span>{props.state.llmOutput}</span>
+              </Match>
+
+              <Match
+                when={
                   isEdit() &&
                   (props.state.phase === "editing" ||
+                    props.state.phase === "reviewing" ||
                     props.state.phase === "done") &&
                   props.state.llmOutput.length > 0
                 }
@@ -360,24 +377,93 @@ export function VoiceHud(props: VoiceHudProps) {
               gap: "8px",
             })}
           >
-            <span>
-              <kbd
+            <Show
+              when={props.state.phase === "reviewing"}
+              fallback={
+                <span>
+                  <kbd
+                    class={css({
+                      fontFamily: "mono",
+                      fontSize: "10px",
+                      padding: "1px 5px",
+                      borderRadius: "5px",
+                      bg: "surface.inset",
+                      borderWidth: "1px",
+                      borderStyle: "solid",
+                      borderColor: "surface.insetBorder",
+                      color: "fg.muted",
+                    })}
+                  >
+                    {props.state.shortcutLabel}
+                  </kbd>{" "}
+                  を離すと確定
+                </span>
+              }
+            >
+              <span
                 class={css({
-                  fontFamily: "mono",
-                  fontSize: "10px",
-                  padding: "1px 5px",
-                  borderRadius: "5px",
-                  bg: "surface.inset",
-                  borderWidth: "1px",
-                  borderStyle: "solid",
-                  borderColor: "surface.insetBorder",
-                  color: "fg.muted",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  flexWrap: "wrap",
                 })}
               >
-                {props.state.shortcutLabel}
-              </kbd>{" "}
-              を離すと確定
-            </span>
+                <span>
+                  <kbd
+                    class={css({
+                      fontFamily: "mono",
+                      fontSize: "10px",
+                      padding: "1px 5px",
+                      borderRadius: "5px",
+                      bg: "surface.inset",
+                      borderWidth: "1px",
+                      borderStyle: "solid",
+                      borderColor: "surface.insetBorder",
+                      color: "accent.success",
+                    })}
+                  >
+                    Enter
+                  </kbd>{" "}
+                  確定
+                </span>
+                <span>
+                  <kbd
+                    class={css({
+                      fontFamily: "mono",
+                      fontSize: "10px",
+                      padding: "1px 5px",
+                      borderRadius: "5px",
+                      bg: "surface.inset",
+                      borderWidth: "1px",
+                      borderStyle: "solid",
+                      borderColor: "surface.insetBorder",
+                      color: "fg.muted",
+                    })}
+                  >
+                    Esc
+                  </kbd>{" "}
+                  取消
+                </span>
+                <span>
+                  <kbd
+                    class={css({
+                      fontFamily: "mono",
+                      fontSize: "10px",
+                      padding: "1px 5px",
+                      borderRadius: "5px",
+                      bg: "surface.inset",
+                      borderWidth: "1px",
+                      borderStyle: "solid",
+                      borderColor: "surface.insetBorder",
+                      color: "accent.edit",
+                    })}
+                  >
+                    {props.state.shortcutLabel}
+                  </kbd>{" "}
+                  追加編集
+                </span>
+              </span>
+            </Show>
 
             <div
               class={css({
