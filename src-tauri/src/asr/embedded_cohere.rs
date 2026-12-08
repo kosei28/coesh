@@ -23,7 +23,8 @@ const NORM_EPS: f32 = 1e-5;
 const MAX_CLIP_SECONDS: usize = 35;
 const MAX_AUDIO_SAMPLES: usize = (MAX_CLIP_SECONDS + 1) * 16_000;
 const MAX_DECODE_STEPS: usize = 512;
-const MAX_PROMPT_ROWS: usize = 8;
+const VERIFY_BLOCK: usize = 16;
+const PREFIX_FP_SAMPLES: usize = 64;
 
 const EPI_STORE: i32 = 0;
 const EPI_SWIGLU: i32 = 1;
@@ -220,23 +221,70 @@ struct PrecompiledPipelines {
     gemm_residual: GemmTileSet,
     gemm_store_nobias: GemmTileSet,
     // Decoder pipelines
-    dec_embed: MetalPipeline,
+    dec_embed_range_norm0: MetalPipeline,
     dec_rmsnorm: MetalPipeline,
-    dec_prep: MetalPipeline,
-    dec_self_attn: MetalPipeline,
+    dec_prep_range: MetalPipeline,
+    dec_self_attn_range: MetalPipeline,
     dec_self_attn_one: MetalPipeline,
     dec_cross_attn: MetalPipeline,
+    dec_argmax_rows: MetalPipeline,
     dec_next_reduced: MetalPipeline,
     // Decoder Q4 GEMV (ALL FUSED_NORM=false reading hot L1 half[1024] from dec_rmsnorm!)
     q4_store_r1: MetalPipeline,
     q4_store_r2: MetalPipeline,
-    q4_store_multi: MetalPipeline,
+    q4_block_store: MetalPipeline,
     q4_res_r1: MetalPipeline,
     q4_res_r2: MetalPipeline,
-    q4_res_multi: MetalPipeline,
+    q4_block_res: MetalPipeline,
     q4_swiglu_r2: MetalPipeline,
-    q4_swiglu_multi: MetalPipeline,
+    q4_block_swiglu: MetalPipeline,
     q4_head_argmax: MetalPipeline,
+    q4_head_b16: MetalPipeline,
+}
+
+struct PrefixHint {
+    prompt_ids: Vec<u32>,
+    generated_ids: Vec<u32>,
+    audio_len: usize,
+    fp_stride: usize,
+    fp_samples: Vec<u32>,
+}
+
+impl PrefixHint {
+    fn from_run(prompt_ids: Vec<u32>, generated_ids: Vec<u32>, samples: &[f32]) -> Self {
+        let fp_span = samples.len().min(16_000);
+        let fp_stride = (fp_span / PREFIX_FP_SAMPLES).max(1);
+        let fp_samples = (0..fp_span)
+            .step_by(fp_stride)
+            .take(PREFIX_FP_SAMPLES)
+            .map(|i| samples[i].to_bits())
+            .collect();
+        Self {
+            prompt_ids,
+            generated_ids,
+            audio_len: samples.len(),
+            fp_stride,
+            fp_samples,
+        }
+    }
+
+    fn matches(&self, prompt_ids: &[u32], samples: &[f32]) -> bool {
+        if self.generated_ids.is_empty() || self.prompt_ids != prompt_ids {
+            return false;
+        }
+        // Allow both growing clips (live preview / soft breath) and slight valley trims (35s hard split).
+        if samples.len().saturating_mul(2) < self.audio_len {
+            return false;
+        }
+        let fp_span = self.audio_len.min(16_000);
+        if samples.len() < fp_span {
+            return false;
+        }
+        self.fp_samples
+            .iter()
+            .enumerate()
+            .all(|(k, &bits)| samples[k * self.fp_stride].to_bits() == bits)
+    }
 }
 
 struct LoadedCohereMetal {
@@ -247,28 +295,24 @@ struct LoadedCohereMetal {
     pipes: PrecompiledPipelines,
     tokenizer: Tokenizer,
     max_t3: usize,
-    // Pre-allocated encoder scratch buffers (zero runtime allocation!)
+    prefix_hint: Option<PrefixHint>,
+    last_hint_reset_gen: u64,
+    // Shared CPU/GPU I/O buffers
     audio_buf: MetalBuffer,
-    mel_buf: MetalBuffer,
-    mel_stats_buf: MetalBuffer,
-    sub0: MetalBuffer,
-    sub1: MetalBuffer,
-    sub1p: MetalBuffer,
-    sub2: MetalBuffer,
-    sub2p: MetalBuffer,
-    x_buf: MetalBuffer,
-    xn_buf: MetalBuffer,
-    h_buf: MetalBuffer,
-    qkv_buf: MetalBuffer,
-    ah_buf: MetalBuffer,
-    g_buf: MetalBuffer,
-    g2_buf: MetalBuffer,
-    enc_buf: MetalBuffer,
+    tokens_buf: MetalBuffer,
+    pred_tokens_buf: MetalBuffer,
+    state_buf: MetalBuffer,
     enc_cos: MetalBuffer,
     enc_sin: MetalBuffer,
     dec_cos: MetalBuffer,
     dec_sin: MetalBuffer,
-    // Pre-allocated decoder scratch buffers
+    // GPU-only StorageModePrivate scratch buffers (aliased into 3 pools for encoder/subsampler)
+    mel_buf: MetalBuffer,
+    mel_stats_buf: MetalBuffer,
+    x_buf: MetalBuffer,
+    pool_a: MetalBuffer, // sub0 | sub1p | sub2p | qkv_buf
+    pool_b: MetalBuffer, // sub1 | sub2 | h_buf | g_buf
+    pool_c: MetalBuffer, // xn_buf | ah_buf | g2_buf | enc_buf
     cross_kv_buf: MetalBuffer,
     xd_buf: MetalBuffer,
     xdn_buf: MetalBuffer,
@@ -279,8 +323,6 @@ struct LoadedCohereMetal {
     argmax_partials_buf: MetalBuffer,
     cache_k_buf: MetalBuffer,
     cache_v_buf: MetalBuffer,
-    tokens_buf: MetalBuffer,
-    state_buf: MetalBuffer,
 }
 
 /// Embedded pure-Rust Metal 4.0 provider for official
@@ -291,6 +333,7 @@ pub struct EmbeddedCohereAsrProvider {
     display_label: String,
     loaded: Arc<Mutex<Option<LoadedCohereMetal>>>,
     provisional_gen: Arc<AtomicU64>,
+    hint_reset_gen: Arc<AtomicU64>,
 }
 
 impl EmbeddedCohereAsrProvider {
@@ -302,6 +345,7 @@ impl EmbeddedCohereAsrProvider {
             display_label: format!("{} (Metal 4)", spec.display_name),
             loaded: Arc::new(Mutex::new(None)),
             provisional_gen: Arc::new(AtomicU64::new(0)),
+            hint_reset_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -322,6 +366,23 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
 
     fn cancel_provisional(&self) {
         self.provisional_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn reset_session_hint(&self) {
+        self.hint_reset_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn warmup_gpu(&self) {
+        let loaded_arc = Arc::clone(&self.loaded);
+        std::thread::spawn(move || {
+            let Ok(guard) = loaded_arc.try_lock() else {
+                return;
+            };
+            let Some(engine) = guard.as_ref() else {
+                return;
+            };
+            let _ = dispatch_gpu_clock_warmup(engine);
+        });
     }
 
     async fn health_check(&self) -> ProviderHealth {
@@ -369,6 +430,7 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
         let dir = self.model_dir.clone();
         let cfg = self.cfg.clone();
         let prov_gen_arc = Arc::clone(&self.provisional_gen);
+        let hint_reset_arc = Arc::clone(&self.hint_reset_gen);
         let expected_gen = if opts.is_provisional {
             Some(prov_gen_arc.load(Ordering::Acquire))
         } else {
@@ -408,6 +470,11 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
                 *guard = Some(load_cohere_metal(&dir)?);
             }
             let engine = guard.as_mut().unwrap();
+            let cur_reset_gen = hint_reset_arc.load(Ordering::Acquire);
+            if engine.last_hint_reset_gen != cur_reset_gen {
+                engine.prefix_hint = None;
+                engine.last_hint_reset_gen = cur_reset_gen;
+            }
             let cancel_check = || -> bool {
                 match expected_gen {
                     Some(g) => prov_gen_arc.load(Ordering::Acquire) != g,
@@ -475,41 +542,47 @@ fn load_cohere_metal(dir: &Path) -> Result<LoadedCohereMetal> {
     let dec_kv_heads = cfg.decoder_config.num_key_value_heads;
     let dec_hd = cfg.decoder_config.head_dim;
 
+    // Shared CPU/GPU I/O buffers
     let audio_buf = ctx.alloc_buffer(MAX_AUDIO_SAMPLES * 4)?;
-    let mel_buf = ctx.alloc_buffer(max_valid_frames * 128 * 4)?;
-    let mel_stats_buf = ctx.alloc_buffer(128 * 8)?;
-    let sub0 = ctx.alloc_buffer(max_t1 * 64 * 256 * 2)?;
-    let sub1 = ctx.alloc_buffer(max_t2 * 32 * 256 * 2)?;
-    let sub1p = ctx.alloc_buffer(max_t2 * 32 * 256 * 2)?;
-    let sub2 = ctx.alloc_buffer(max_t3 * 16 * 256 * 2)?;
-    let sub2p = ctx.alloc_buffer(max_t3 * 16 * 256 * 2)?;
-
-    let x_buf = ctx.alloc_buffer(max_t3 * d * 4)?;
-    let xn_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
-    let h_buf = ctx.alloc_buffer(max_t3 * f * 2)?;
-    // Pad 32 rows at end of qkv so FlashAttention's 32-row blocks never read past buffer end
-    let qkv_buf = ctx.alloc_buffer((max_t3 + 32) * 3 * d * 2)?;
-    let ah_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
-    let g_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
-    let g2_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
-    let enc_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
-
+    let tokens_buf = ctx.alloc_buffer(MAX_DECODE_STEPS * 4)?;
+    let pred_tokens_buf = ctx.alloc_buffer(MAX_DECODE_STEPS * 4)?;
+    let state_buf = ctx.alloc_buffer(std::mem::size_of::<DecState>())?;
     let (enc_cos, enc_sin) = build_rope_tables(&ctx, max_t3 + 16, enc_hd, 10000.0)?;
     let (dec_cos, dec_sin) = build_rope_tables(&ctx, MAX_DECODE_STEPS + 16, dec_hd, 10000.0)?;
 
-    let cross_kv_buf = ctx.alloc_buffer(dl * max_t3 * 2 * dd * 2)?;
-    let xd_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * dd * 4)?;
-    let xdn_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * dd * 2)?;
-    let dqkv_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * (dec_heads + 2 * dec_kv_heads) * dec_hd * 2)?;
-    let dah_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * dd * 2)?;
-    let dq_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * dd * 2)?;
-    let dh_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * df * 2)?;
+    // GPU-only StorageModePrivate scratch buffers + 3 non-overlapping aliased encoder pools
+    let mel_buf = ctx.alloc_private_buffer(max_valid_frames * 128 * 4)?;
+    let mel_stats_buf = ctx.alloc_private_buffer(128 * 8)?;
+    let x_buf = ctx.alloc_private_buffer(max_t3 * d * 4)?;
+
+    // Pool A: sub0 | sub1p | sub2p | qkv_buf (padded +32 rows for FlashAttention block loads)
+    let pool_a_bytes = (max_t1 * 64 * 256 * 2)
+        .max(max_t2 * 32 * 256 * 2)
+        .max(max_t3 * 16 * 256 * 2)
+        .max((max_t3 + 32) * 3 * d * 2);
+    // Pool B: sub1 | sub2 | h_buf | g_buf
+    let pool_b_bytes = (max_t2 * 32 * 256 * 2)
+        .max(max_t3 * 16 * 256 * 2)
+        .max(max_t3 * f * 2)
+        .max(max_t3 * d * 2);
+    // Pool C: xn_buf | ah_buf | g2_buf | enc_buf
+    let pool_c_bytes = max_t3 * d * 2;
+    let pool_a = ctx.alloc_private_buffer(pool_a_bytes)?;
+    let pool_b = ctx.alloc_private_buffer(pool_b_bytes)?;
+    let pool_c = ctx.alloc_private_buffer(pool_c_bytes)?;
+
+    let cross_kv_buf = ctx.alloc_private_buffer(dl * max_t3 * 2 * dd * 2)?;
+    let xd_buf = ctx.alloc_private_buffer(VERIFY_BLOCK * dd * 4)?;
+    let xdn_buf = ctx.alloc_private_buffer(VERIFY_BLOCK * dd * 2)?;
+    let dqkv_buf =
+        ctx.alloc_private_buffer(VERIFY_BLOCK * (dec_heads + 2 * dec_kv_heads) * dec_hd * 2)?;
+    let dah_buf = ctx.alloc_private_buffer(VERIFY_BLOCK * dd * 2)?;
+    let dq_buf = ctx.alloc_private_buffer(VERIFY_BLOCK * dd * 2)?;
+    let dh_buf = ctx.alloc_private_buffer(VERIFY_BLOCK * df * 2)?;
     let num_head_blocks = cfg.decoder_config.vocab_size.div_ceil(8 * HEAD_GV_ROWS);
-    let argmax_partials_buf = ctx.alloc_buffer(num_head_blocks * 8)?;
-    let cache_k_buf = ctx.alloc_buffer(dl * dec_kv_heads * MAX_DECODE_STEPS * dec_hd * 2)?;
-    let cache_v_buf = ctx.alloc_buffer(dl * dec_kv_heads * MAX_DECODE_STEPS * dec_hd * 2)?;
-    let tokens_buf = ctx.alloc_buffer(MAX_DECODE_STEPS * 4)?;
-    let state_buf = ctx.alloc_buffer(std::mem::size_of::<DecState>())?;
+    let argmax_partials_buf = ctx.alloc_private_buffer(VERIFY_BLOCK * num_head_blocks * 8)?;
+    let cache_k_buf = ctx.alloc_private_buffer(dl * dec_kv_heads * MAX_DECODE_STEPS * dec_hd * 2)?;
+    let cache_v_buf = ctx.alloc_private_buffer(dl * dec_kv_heads * MAX_DECODE_STEPS * dec_hd * 2)?;
 
     info!(
         device = %ctx.device_name(),
@@ -521,7 +594,7 @@ fn load_cohere_metal(dir: &Path) -> Result<LoadedCohereMetal> {
         "Metal 4 Cohere Transcribe 2 engine ready"
     );
 
-    Ok(LoadedCohereMetal {
+    let engine = LoadedCohereMetal {
         ctx,
         cfg,
         weights,
@@ -529,26 +602,22 @@ fn load_cohere_metal(dir: &Path) -> Result<LoadedCohereMetal> {
         pipes,
         tokenizer,
         max_t3,
+        prefix_hint: None,
+        last_hint_reset_gen: 0,
         audio_buf,
-        mel_buf,
-        mel_stats_buf,
-        sub0,
-        sub1,
-        sub1p,
-        sub2,
-        sub2p,
-        x_buf,
-        xn_buf,
-        h_buf,
-        qkv_buf,
-        ah_buf,
-        g_buf,
-        g2_buf,
-        enc_buf,
+        tokens_buf,
+        pred_tokens_buf,
+        state_buf,
         enc_cos,
         enc_sin,
         dec_cos,
         dec_sin,
+        mel_buf,
+        mel_stats_buf,
+        x_buf,
+        pool_a,
+        pool_b,
+        pool_c,
         cross_kv_buf,
         xd_buf,
         xdn_buf,
@@ -559,9 +628,11 @@ fn load_cohere_metal(dir: &Path) -> Result<LoadedCohereMetal> {
         argmax_partials_buf,
         cache_k_buf,
         cache_v_buf,
-        tokens_buf,
-        state_buf,
-    })
+    };
+    // Prime Metal GPU page tables & shader caches once during load/preload so the user's
+    // very first push-to-talk clip has zero first-submission stall!
+    let _ = dispatch_gpu_clock_warmup(&engine);
+    Ok(engine)
 }
 
 fn build_rope_tables(
@@ -709,22 +780,24 @@ fn precompile_pipelines(ctx: &mut MetalContext, cfg: &CohereV2Config) -> Result<
         gemm_glu: GemmTileSet::compile(ctx, EPI_GLU, true)?,
         gemm_residual: GemmTileSet::compile(ctx, EPI_RESIDUAL, true)?,
         gemm_store_nobias: GemmTileSet::compile(ctx, EPI_STORE, false)?,
-        dec_embed: ctx.pipeline("dec_embed", &[], &[])?,
+        dec_embed_range_norm0: ctx.pipeline("dec_embed_range_norm0", &[], &[])?,
         dec_rmsnorm: ctx.pipeline("dec_rmsnorm", &[], &[])?,
-        dec_prep: ctx.pipeline("dec_prep", &[], &[])?,
-        dec_self_attn: ctx.pipeline("dec_self_attn", &[], &[])?,
+        dec_prep_range: ctx.pipeline("dec_prep_range", &[], &[])?,
+        dec_self_attn_range: ctx.pipeline("dec_self_attn_range", &[], &[])?,
         dec_self_attn_one: ctx.pipeline("dec_self_attn_one", &[], &[])?,
         dec_cross_attn: ctx.pipeline("dec_cross_attn", &[], &[])?,
+        dec_argmax_rows: ctx.pipeline("dec_argmax_rows", &[], &[])?,
         dec_next_reduced: ctx.pipeline("dec_next_reduced", &[], &[])?,
         q4_store_r1: ctx.pipeline("gemv_q4_r1", &[(0, EPI_STORE)], &[(2, true), (3, false)])?,
         q4_store_r2: ctx.pipeline("gemv_q4_r2", &[(0, EPI_STORE)], &[(2, true), (3, false)])?,
-        q4_store_multi: ctx.pipeline("gemv_q4_r1_rows", &[(0, EPI_STORE)], &[(2, true), (3, false)])?,
+        q4_block_store: ctx.pipeline("gemv_q4_block16", &[(0, EPI_STORE)], &[(2, true)])?,
         q4_res_r1: ctx.pipeline("gemv_q4_r1", &[(0, EPI_RESIDUAL)], &[(2, true), (3, false)])?,
         q4_res_r2: ctx.pipeline("gemv_q4_r2", &[(0, EPI_RESIDUAL)], &[(2, true), (3, false)])?,
-        q4_res_multi: ctx.pipeline("gemv_q4_r1_rows", &[(0, EPI_RESIDUAL)], &[(2, true), (3, false)])?,
+        q4_block_res: ctx.pipeline("gemv_q4_block16", &[(0, EPI_RESIDUAL)], &[(2, true)])?,
         q4_swiglu_r2: ctx.pipeline("gemv_q4_r2", &[(0, EPI_SWIGLU)], &[(2, true), (3, false)])?,
-        q4_swiglu_multi: ctx.pipeline("gemv_q4_r1_rows", &[(0, EPI_SWIGLU)], &[(2, true), (3, false)])?,
+        q4_block_swiglu: ctx.pipeline("gemv_q4_block16", &[(0, EPI_SWIGLU)], &[(2, true)])?,
         q4_head_argmax: ctx.pipeline("gemv_q4_head_r8", &[], &[(2, true)])?,
+        q4_head_b16: ctx.pipeline("gemv_q4_head_b16", &[], &[])?,
     })
 }
 
@@ -741,6 +814,7 @@ fn run_inference(
     // Safety guard for clips > 35s passed directly: chunk at 35s energy valleys.
     let max_single = MAX_CLIP_SECONDS * 16_000;
     if samples.len() > max_single {
+        engine.prefix_hint = None;
         let mut parts = Vec::new();
         let mut pos = 0usize;
         while pos < samples.len() {
@@ -748,16 +822,53 @@ fn run_inference(
                 return Ok(String::new());
             }
             let end = (pos + max_single).min(samples.len());
+            engine.prefix_hint = None;
             let txt = run_single_chunk(engine, &samples[pos..end], opts, is_cancelled)?;
             if !txt.is_empty() {
                 parts.push(txt);
             }
             pos = end;
         }
+        engine.prefix_hint = None;
         return Ok(crate::asr::join_transcript_segments(&parts));
     }
 
     run_single_chunk(engine, samples, opts, is_cancelled)
+}
+
+/// Dispatch a tiny ~2 ms GPU compute burst on scratch buffers to wake Apple GPU clocks
+/// from idle P-state before audio transcription starts.
+fn dispatch_gpu_clock_warmup(e: &LoadedCohereMetal) -> Result<()> {
+    let cb = e.ctx.command_buffer()?;
+    {
+        let enc = cb.compute_encoder()?;
+        let wb = &e.weights.buffer;
+        let d = e.cfg.encoder_config.hidden_size;
+        let l0 = &e.offsets.enc_layers[0];
+        // Read finite initialized bytes from `audio_buf` (2.2 MB >> 32 * d * 2) into scratch `pool_a`
+        for _ in 0..8 {
+            encode_gemm_i8(
+                &e.pipes.gemm_store_nobias,
+                wb,
+                &enc,
+                &e.audio_buf,
+                0,
+                l0.attn_qkv,
+                &e.pool_a,
+                0,
+                32,
+                3 * d,
+                d,
+                false,
+                false,
+                1.0,
+            );
+        }
+        enc.end_encoding();
+    }
+    cb.commit();
+    cb.wait_until_completed()?;
+    Ok(())
 }
 
 fn run_single_chunk(
@@ -783,73 +894,82 @@ fn run_single_chunk(
         dst.copy_from_slice(samples);
     }
 
-    // 2. Initialize decoder prompt tokens & DecState in shared memory
+    // 2. Build prompt tokens & check if a matching previous preview enables lossless prefix verification
     let prompt_ids = build_prompt_ids(&engine.tokenizer, opts)?;
-    if prompt_ids.len() > MAX_PROMPT_ROWS {
-        bail!("Prompt length {} exceeds MAX_PROMPT_ROWS={MAX_PROMPT_ROWS}", prompt_ids.len());
+    let prompt_len = prompt_ids.len();
+    if prompt_len > VERIFY_BLOCK {
+        bail!("Prompt length {prompt_len} exceeds VERIFY_BLOCK={VERIFY_BLOCK}");
     }
+
+    let (draft_tokens, prev_audio_len) = match engine.prefix_hint.as_ref() {
+        Some(h) if h.matches(&prompt_ids, samples) => {
+            let max_draft = MAX_DECODE_STEPS.saturating_sub(prompt_len + 2);
+            (
+                h.generated_ids.iter().copied().take(max_draft).collect::<Vec<_>>(),
+                h.audio_len,
+            )
+        }
+        _ => (Vec::new(), 0),
+    };
+    let use_verify = !draft_tokens.is_empty();
+    let total_prefill = prompt_len + draft_tokens.len();
+
     unsafe {
         let tok = engine.tokens_buf.as_mut_slice::<i32>(MAX_DECODE_STEPS);
         for (i, &id) in prompt_ids.iter().enumerate() {
             tok[i] = id as i32;
         }
+        for (i, &id) in draft_tokens.iter().enumerate() {
+            tok[prompt_len + i] = id as i32;
+        }
         let st = engine.state_buf.as_mut_slice::<DecState>(1);
         st[0] = DecState {
-            pos: (prompt_ids.len() - 1) as i32,
+            pos: (total_prefill - 1) as i32,
             done: 0,
-            prompt_len: prompt_ids.len() as i32,
+            prompt_len: prompt_len as i32,
             max_len: MAX_DECODE_STEPS as i32,
             eos: engine.cfg.eos_token_id as i32,
             pad: [0; 3],
         };
     }
 
-    // 3. Encode ENTIRE frontend + subsampler + encoder + cross-KV + prompt embedding in ONE command buffer!
+    // 3. Encode ENTIRE frontend + subsampler + encoder + concurrent cross-KV in ONE command buffer!
     let t_cpu0 = Instant::now();
     let cb_enc = engine.ctx.command_buffer()?;
-    {
-        let enc = cb_enc.compute_encoder()?;
-        encode_encoder_pass(engine, &enc, samples.len(), valid_frames, t1, t2, t3)?;
-        encode_prompt_embedding(engine, &enc, prompt_ids.len());
-        enc.end_encoding();
-    }
+    encode_encoder_pass(
+        engine,
+        &cb_enc,
+        samples.len(),
+        valid_frames,
+        t1,
+        t2,
+        t3,
+        if use_verify { None } else { Some(prompt_len) },
+    )?;
     let cpu_enc_ms = t_cpu0.elapsed().as_secs_f64() * 1000.0;
     cb_enc.commit();
 
-    // 4. Pipeline decoder step batches so the GPU never waits for the CPU, while avoiding wasted tail steps.
-    let max_steps = MAX_DECODE_STEPS.saturating_sub(prompt_ids.len());
-    let audio_secs = samples.len() as f64 / 16_000.0;
-    let estimate = (1 + (audio_secs * 4.2) as usize + 3).min(max_steps);
-    let mut encoded_steps = 0usize;
-    let mut inflight: VecDeque<(bool, MetalCommandBuffer)> = VecDeque::with_capacity(4);
     let t_enc_submit = Instant::now();
-    inflight.push_back((true, cb_enc));
     let mut enc_gpu_ms = 0.0;
     let mut dec_gpu_ms = 0.0;
     let mut cpu_dec_ms = 0.0;
-
+    let mut encoded_steps = 0usize;
+    let mut verified_matched = 0usize;
     let state_ptr = engine.state_buf.contents_ptr().cast::<DecState>();
     let mut cancelled = false;
+    let mut inflight: VecDeque<(bool, MetalCommandBuffer)> = VecDeque::with_capacity(4);
 
-    while encoded_steps < max_steps {
-        if is_cancelled() {
-            unsafe {
-                std::ptr::write_volatile(&mut (*state_ptr).done, 1);
-            }
-            cancelled = true;
-            break;
-        }
-        let done_now = unsafe { std::ptr::read_volatile(&(*state_ptr).done) };
-        if done_now != 0 {
-            break;
-        }
-        if encoded_steps >= estimate {
-            while inflight.len() >= 2 {
-                if let Some((is_enc, cb)) = inflight.pop_front() {
-                    cb.wait_until_completed()?;
-                    if is_enc { enc_gpu_ms = cb.gpu_elapsed_ms(); } else { dec_gpu_ms += cb.gpu_elapsed_ms(); }
-                }
-            }
+    let generated: Vec<u32> = if use_verify {
+        // 4A. Block-by-block lossless 16-row parallel prefix verification with immediate early exit
+        // on the first mismatched block (never wastes GPU work on diverged suffix blocks!).
+        let mut matched = 0usize;
+        let mut next_tok = engine.cfg.eos_token_id;
+        let mut diverged = false;
+        let mut pos0 = 0usize;
+        let mut enc_waited = false;
+        let mut cb_enc_opt = Some(cb_enc);
+
+        while pos0 < total_prefill && !diverged {
             if is_cancelled() {
                 unsafe {
                     std::ptr::write_volatile(&mut (*state_ptr).done, 1);
@@ -857,67 +977,139 @@ fn run_single_chunk(
                 cancelled = true;
                 break;
             }
-            let done_after = unsafe { std::ptr::read_volatile(&(*state_ptr).done) };
-            if done_after != 0 {
+            let rows = (total_prefill - pos0).min(VERIFY_BLOCK);
+            let td0 = Instant::now();
+            let cb_verify = engine.ctx.command_buffer()?;
+            {
+                let enc = cb_verify.compute_encoder()?;
+                encode_verify_single_block(engine, &enc, t3, pos0, rows);
+                enc.end_encoding();
+            }
+            cpu_dec_ms += td0.elapsed().as_secs_f64() * 1000.0;
+            cb_verify.commit();
+
+            if !enc_waited {
+                if let Some(cb) = cb_enc_opt.take() {
+                    cb.wait_until_completed()?;
+                    enc_gpu_ms = cb.gpu_elapsed_ms();
+                }
+                enc_waited = true;
+            }
+            cb_verify.wait_until_completed()?;
+            dec_gpu_ms += cb_verify.gpu_elapsed_ms();
+
+            if is_cancelled() {
+                cancelled = true;
                 break;
             }
-        }
 
-        let batch = if encoded_steps < estimate {
-            (estimate - encoded_steps).min(8)
+            let pred = unsafe { engine.pred_tokens_buf.as_slice::<i32>(pos0 + rows) };
+            let check_start = pos0.max(prompt_len - 1);
+            for pos in check_start..(pos0 + rows) {
+                let i = pos - (prompt_len - 1);
+                let p = pred[pos] as u32;
+                if i < draft_tokens.len() && p == draft_tokens[i] {
+                    matched += 1;
+                } else {
+                    next_tok = p;
+                    diverged = true;
+                    break;
+                }
+            }
+            pos0 += rows;
+        }
+        if let Some(cb) = cb_enc_opt.take() {
+            cb.wait_until_completed()?;
+            enc_gpu_ms = cb.gpu_elapsed_ms();
+        }
+        if cancelled || is_cancelled() {
+            return Ok(String::new());
+        }
+        verified_matched = matched;
+
+        if next_tok == engine.cfg.eos_token_id {
+            draft_tokens[..matched].to_vec()
         } else {
-            4
-        }
-        .min(max_steps - encoded_steps);
+            let resume_pos = prompt_len + matched;
+            unsafe {
+                let tok = engine.tokens_buf.as_mut_slice::<i32>(MAX_DECODE_STEPS);
+                tok[resume_pos] = next_tok as i32;
+                let st = engine.state_buf.as_mut_slice::<DecState>(1);
+                st[0].pos = resume_pos as i32;
+                st[0].done = 0;
+            }
 
-        let td0 = Instant::now();
-        let cb_dec = engine.ctx.command_buffer()?;
-        {
-            let enc = cb_dec.compute_encoder()?;
-            encode_decoder_steps(
+            let max_steps = MAX_DECODE_STEPS.saturating_sub(resume_pos + 1);
+            let delta_secs =
+                ((samples.len().saturating_sub(prev_audio_len)) as f64 / 16_000.0).max(0.0);
+            let tail_est = if matched == draft_tokens.len() {
+                (delta_secs * 5.0) as usize + 4
+            } else {
+                // Diverged mid-prefix: estimate remaining tokens from remaining draft + new audio
+                draft_tokens.len().saturating_sub(matched) + (delta_secs * 4.5) as usize + 4
+            };
+            let estimate = tail_est.clamp(4, max_steps.max(1));
+
+            run_autoregressive_loop(
                 engine,
-                &enc,
-                batch,
+                &mut inflight,
                 t3,
-                if encoded_steps == 0 { prompt_ids.len() } else { 1 },
-            );
-            enc.end_encoding();
+                max_steps,
+                estimate,
+                1,
+                Some(resume_pos),
+                is_cancelled,
+                &mut encoded_steps,
+                &mut enc_gpu_ms,
+                &mut dec_gpu_ms,
+                &mut cpu_dec_ms,
+                &mut cancelled,
+            )?;
+
+            if cancelled || is_cancelled() {
+                return Ok(String::new());
+            }
+            read_generated_tokens(engine, prompt_len)
         }
-        cpu_dec_ms += td0.elapsed().as_secs_f64() * 1000.0;
-        cb_dec.commit();
-        inflight.push_back((false, cb_dec));
-        encoded_steps += batch;
-    }
+    } else {
+        // 4B. Normal single-pass cold decode (prompt prefill + pipelined autoregressive loop)
+        inflight.push_back((true, cb_enc));
+        let max_steps = MAX_DECODE_STEPS.saturating_sub(prompt_len);
+        let audio_secs = samples.len() as f64 / 16_000.0;
+        let estimate = (1 + (audio_secs * 4.2) as usize + 3).min(max_steps);
 
-    for (is_enc, cb) in inflight {
-        cb.wait_until_completed()?;
-        if is_enc { enc_gpu_ms = cb.gpu_elapsed_ms(); } else { dec_gpu_ms += cb.gpu_elapsed_ms(); }
-    }
-    let wall_after_enc = t_enc_submit.elapsed().as_secs_f64() * 1000.0;
+        run_autoregressive_loop(
+            engine,
+            &mut inflight,
+            t3,
+            max_steps,
+            estimate,
+            prompt_len,
+            None,
+            is_cancelled,
+            &mut encoded_steps,
+            &mut enc_gpu_ms,
+            &mut dec_gpu_ms,
+            &mut cpu_dec_ms,
+            &mut cancelled,
+        )?;
 
-    if cancelled || is_cancelled() {
-        return Ok(String::new());
-    }
-
-    let (final_pos, tok_slice) = unsafe {
-        let st = &engine.state_buf.as_slice::<DecState>(1)[0];
-        let count = ((st.pos + 2).max(0) as usize).min(MAX_DECODE_STEPS);
-        let toks = engine.tokens_buf.as_slice::<i32>(count);
-        (count, toks)
+        if cancelled || is_cancelled() {
+            return Ok(String::new());
+        }
+        read_generated_tokens(engine, prompt_len)
     };
 
-    let mut generated = Vec::with_capacity(final_pos.saturating_sub(prompt_ids.len()));
-    for &id in &tok_slice[prompt_ids.len()..final_pos] {
-        let u = id as u32;
-        if u == engine.cfg.eos_token_id {
-            break;
-        }
-        generated.push(u);
-    }
+    let wall_after_enc = t_enc_submit.elapsed().as_secs_f64() * 1000.0;
+
+    // Cache verified/generated tokens as lossless prefix hint for the next growing preview or commit
+    engine.prefix_hint = Some(PrefixHint::from_run(prompt_ids, generated.clone(), samples));
 
     tracing::debug!(
         t3,
         tokens = generated.len(),
+        draft = draft_tokens.len(),
+        matched = verified_matched,
         encoded_steps,
         cpu_enc_ms = format!("{cpu_enc_ms:.1}"),
         cpu_dec_ms = format!("{cpu_dec_ms:.1}"),
@@ -928,8 +1120,9 @@ fn run_single_chunk(
     );
     if std::env::var_os("KOE_ASR_PROFILE").is_some() {
         eprintln!(
-            "  [profile] t3={t3} tok={} steps={encoded_steps} cpu_enc={cpu_enc_ms:.1}ms cpu_dec={cpu_dec_ms:.1}ms enc_gpu={enc_gpu_ms:.1}ms dec_gpu={dec_gpu_ms:.1}ms wall={wall_after_enc:.1}ms",
-            generated.len()
+            "  [profile] t3={t3} tok={} draft={} match={verified_matched} steps={encoded_steps} cpu_enc={cpu_enc_ms:.1}ms cpu_dec={cpu_dec_ms:.1}ms enc_gpu={enc_gpu_ms:.1}ms dec_gpu={dec_gpu_ms:.1}ms wall={wall_after_enc:.1}ms",
+            generated.len(),
+            draft_tokens.len(),
         );
     }
 
@@ -938,6 +1131,119 @@ fn run_single_chunk(
         .decode(&generated, true)
         .map_err(|e| anyhow::anyhow!("Tokenizer decode failed: {e}"))?;
     Ok(decoded.trim().to_string())
+}
+
+fn read_generated_tokens(engine: &LoadedCohereMetal, prompt_len: usize) -> Vec<u32> {
+    let (final_pos, tok_slice) = unsafe {
+        let st = &engine.state_buf.as_slice::<DecState>(1)[0];
+        let count = ((st.pos + 2).max(0) as usize).min(MAX_DECODE_STEPS);
+        let toks = engine.tokens_buf.as_slice::<i32>(count);
+        (count, toks)
+    };
+    let mut generated = Vec::with_capacity(final_pos.saturating_sub(prompt_len));
+    for &id in &tok_slice[prompt_len..final_pos] {
+        let u = id as u32;
+        if u == engine.cfg.eos_token_id {
+            break;
+        }
+        generated.push(u);
+    }
+    generated
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_autoregressive_loop(
+    engine: &LoadedCohereMetal,
+    inflight: &mut VecDeque<(bool, MetalCommandBuffer)>,
+    t3: usize,
+    max_steps: usize,
+    estimate: usize,
+    first_rows: usize,
+    embed_single_pos: Option<usize>,
+    is_cancelled: &dyn Fn() -> bool,
+    encoded_steps: &mut usize,
+    enc_gpu_ms: &mut f64,
+    dec_gpu_ms: &mut f64,
+    cpu_dec_ms: &mut f64,
+    cancelled: &mut bool,
+) -> Result<()> {
+    let state_ptr = engine.state_buf.contents_ptr().cast::<DecState>();
+    let mut pending_embed_pos = embed_single_pos;
+
+    while *encoded_steps < max_steps {
+        if is_cancelled() {
+            unsafe {
+                std::ptr::write_volatile(&mut (*state_ptr).done, 1);
+            }
+            *cancelled = true;
+            break;
+        }
+        let done_now = unsafe { std::ptr::read_volatile(&(*state_ptr).done) };
+        if done_now != 0 {
+            break;
+        }
+        if *encoded_steps >= estimate {
+            while inflight.len() >= 2 {
+                if let Some((is_enc, cb)) = inflight.pop_front() {
+                    cb.wait_until_completed()?;
+                    if is_enc {
+                        *enc_gpu_ms = cb.gpu_elapsed_ms();
+                    } else {
+                        *dec_gpu_ms += cb.gpu_elapsed_ms();
+                    }
+                }
+            }
+            if is_cancelled() {
+                unsafe {
+                    std::ptr::write_volatile(&mut (*state_ptr).done, 1);
+                }
+                *cancelled = true;
+                break;
+            }
+            let done_after = unsafe { std::ptr::read_volatile(&(*state_ptr).done) };
+            if done_after != 0 {
+                break;
+            }
+        }
+
+        let batch = if *encoded_steps < estimate {
+            (estimate - *encoded_steps).min(8)
+        } else {
+            4
+        }
+        .min(max_steps - *encoded_steps);
+
+        let td0 = Instant::now();
+        let cb_dec = engine.ctx.command_buffer()?;
+        {
+            let enc = cb_dec.compute_encoder()?;
+            if let Some(pos) = pending_embed_pos.take() {
+                encode_embed_range_norm0(engine, &enc, pos, 1);
+            }
+            encode_decoder_steps(
+                engine,
+                &enc,
+                batch,
+                t3,
+                if *encoded_steps == 0 { first_rows } else { 1 },
+            );
+            enc.end_encoding();
+        }
+        *cpu_dec_ms += td0.elapsed().as_secs_f64() * 1000.0;
+        cb_dec.commit();
+        inflight.push_back((false, cb_dec));
+        *encoded_steps += batch;
+    }
+
+    while let Some((is_enc, cb)) = inflight.pop_front() {
+        cb.wait_until_completed()?;
+        if is_enc {
+            *enc_gpu_ms = cb.gpu_elapsed_ms();
+        } else {
+            *dec_gpu_ms += cb.gpu_elapsed_ms();
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -997,12 +1303,13 @@ fn encode_rmsnorm(
 #[allow(clippy::too_many_arguments)]
 fn encode_encoder_pass(
     e: &LoadedCohereMetal,
-    enc: &MetalComputeEncoder,
+    cb: &MetalCommandBuffer,
     n_samples: usize,
     valid_frames: usize,
     t1: usize,
     t2: usize,
     t3: usize,
+    embed_prompt_rows: Option<usize>,
 ) -> Result<()> {
     let wb = &e.weights.buffer;
     let off = &e.offsets;
@@ -1014,180 +1321,191 @@ fn encode_encoder_pass(
     let enc_eps = ec.rms_norm_eps as f32;
     let ff_scale = ec.feed_forward_residual_scale as f32;
 
-    // 1. GPU 512-pt FFT + sparse Slaney mel filterbank
-    enc.set_pipeline(&e.pipes.fft_mel);
-    enc.set_buffer(&e.audio_buf, 0, 0);
-    enc.set_buffer(wb, off.mel_window, 1);
-    enc.set_buffer(wb, off.mel_fb, 2);
-    enc.set_buffer(wb, off.mel_span, 3);
-    enc.set_buffer(&e.mel_buf, 0, 4);
-    let mp = MelParams {
-        n_samples: n_samples as i32,
-        n_frames: valid_frames as i32,
-        preemphasis: PREEMPHASIS,
-        log_eps: LOG_EPS,
-    };
-    enc.set_bytes(&mp, 5);
-    enc.dispatch_threadgroups((valid_frames, 1, 1), (256, 1, 1));
+    // Pass A (Serial): FFT Mel -> Subsampler -> Conformer Encoder -> Final RMSNorm
+    {
+        let enc = cb.compute_encoder()?;
 
-    // 2. Per-bin mean & inv-std
-    enc.set_pipeline(&e.pipes.mel_stats);
-    enc.set_buffer(&e.mel_buf, 0, 0);
-    enc.set_buffer(&e.mel_stats_buf, 0, 1);
-    let t_i32 = valid_frames as i32;
-    enc.set_bytes(&t_i32, 2);
-    enc.set_bytes(&NORM_EPS, 3);
-    enc.dispatch_threadgroups((128, 1, 1), (256, 1, 1));
-
-    // 3. Subsampler (conv0 -> dw1 -> pw1 -> dw2 -> pw2 -> out)
-    enc.set_pipeline(&e.pipes.sub_conv0);
-    enc.set_buffer(&e.mel_buf, 0, 0);
-    enc.set_buffer(wb, off.sub_conv0_w, 1);
-    enc.set_buffer(wb, off.sub_conv0_b, 2);
-    enc.set_buffer(&e.sub0, 0, 3);
-    let d2: [i32; 2] = [valid_frames as i32, t1 as i32];
-    enc.set_bytes(&d2, 4);
-    enc.set_buffer(&e.mel_stats_buf, 0, 5);
-    enc.dispatch_threads((256, 64, t1), (256, 1, 1));
-
-    // dw1: [t1, 64, 256] -> [t2, 32, 256]
-    enc.set_pipeline(&e.pipes.sub_dw);
-    enc.set_buffer(&e.sub0, 0, 0);
-    enc.set_buffer(wb, off.sub_dw1_w, 1);
-    enc.set_buffer(wb, off.sub_dw1_b, 2);
-    enc.set_buffer(&e.sub1, 0, 3);
-    let d3_1: [i32; 4] = [t1 as i32, t2 as i32, 64, 0];
-    enc.set_bytes(&d3_1, 4);
-    enc.dispatch_threads((256, 32, t2), (256, 1, 1));
-
-    encode_gemm_i8(
-        &e.pipes.gemm_silu, wb, enc, &e.sub1, 0, off.sub_pw1, &e.sub1p, 0,
-        t2 * 32, 256, 256, false, true, 1.0,
-    );
-
-    // dw2: [t2, 32, 256] -> [t3, 16, 256]
-    enc.set_pipeline(&e.pipes.sub_dw);
-    enc.set_buffer(&e.sub1p, 0, 0);
-    enc.set_buffer(wb, off.sub_dw2_w, 1);
-    enc.set_buffer(wb, off.sub_dw2_b, 2);
-    enc.set_buffer(&e.sub2, 0, 3);
-    let d3_2: [i32; 4] = [t2 as i32, t3 as i32, 32, 0];
-    enc.set_bytes(&d3_2, 4);
-    enc.dispatch_threads((256, 16, t3), (256, 1, 1));
-
-    encode_gemm_i8(
-        &e.pipes.gemm_silu, wb, enc, &e.sub2, 0, off.sub_pw2, &e.sub2p, 0,
-        t3 * 16, 256, 256, false, true, 1.0,
-    );
-
-    // sub.out: [t3, 4096] -> x_buf [t3, D] (FP32 residual stream)
-    encode_gemm_i8(
-        &e.pipes.gemm_float, wb, enc, &e.sub2p, 0, off.sub_out, &e.x_buf, 0,
-        t3, d, 4096, false, true, 1.0,
-    );
-
-    // 4. Conformer encoder blocks (24 for Nano, 48 for 2B)
-    let t3_i32 = t3 as i32;
-    let td_dw: [i32; 2] = [t3 as i32, d as i32];
-    for layer in &off.enc_layers {
-        // FF1 (half-step)
-        encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, layer.norm_ff1, &e.xn_buf, t3, d, enc_eps);
-        encode_gemm_i8(
-            &e.pipes.gemm_swiglu, wb, enc, &e.xn_buf, 0, layer.ff1_gu, &e.h_buf, 0,
-            t3, f, d, true, true, 1.0,
-        );
-        encode_gemm_i8(
-            &e.pipes.gemm_residual, wb, enc, &e.h_buf, 0, layer.ff1_down, &e.x_buf, 0,
-            t3, d, f, false, true, ff_scale,
-        );
-
-        // Self-Attention
-        encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, layer.norm_attn, &e.xn_buf, t3, d, enc_eps);
-        encode_gemm_i8(
-            &e.pipes.gemm_store_nobias, wb, enc, &e.xn_buf, 0, layer.attn_qkv, &e.qkv_buf, 0,
-            t3, 3 * d, d, false, false, 1.0,
-        );
-
-        enc.set_pipeline(&e.pipes.qk_norm_rope_enc);
-        enc.set_buffer(&e.qkv_buf, 0, 0);
-        enc.set_buffer(wb, layer.attn_qn, 1);
-        enc.set_buffer(wb, layer.attn_kn, 2);
-        enc.set_buffer(&e.enc_cos, 0, 3);
-        enc.set_buffer(&e.enc_sin, 0, 4);
-        let qkr = QkNormRopeParams {
-            row_stride: (3 * d) as i32,
-            q_heads: enc_heads as i32,
-            k_heads: enc_heads as i32,
-            q_off: 0,
-            k_off: d as i32,
-            pos0: 0,
-            apply_rope: 1,
-            eps: enc_eps,
+        // 1. GPU 512-pt FFT + sparse Slaney mel filterbank
+        enc.set_pipeline(&e.pipes.fft_mel);
+        enc.set_buffer(&e.audio_buf, 0, 0);
+        enc.set_buffer(wb, off.mel_window, 1);
+        enc.set_buffer(wb, off.mel_fb, 2);
+        enc.set_buffer(wb, off.mel_span, 3);
+        enc.set_buffer(&e.mel_buf, 0, 4);
+        let mp = MelParams {
+            n_samples: n_samples as i32,
+            n_frames: valid_frames as i32,
+            preemphasis: PREEMPHASIS,
+            log_eps: LOG_EPS,
         };
-        enc.set_bytes(&qkr, 5);
-        enc.dispatch_threadgroups((t3, 2 * enc_heads, 1), (32, 1, 1));
+        enc.set_bytes(&mp, 5);
+        enc.dispatch_threadgroups((valid_frames, 1, 1), (256, 1, 1));
 
-        enc.set_pipeline(&e.pipes.flash_attn_enc);
-        enc.set_buffer(&e.qkv_buf, 0, 0);
-        enc.set_buffer(&e.ah_buf, 0, 1);
-        enc.set_bytes(&t3_i32, 2);
-        enc.dispatch_threadgroups((t3.div_ceil(32), enc_heads, 1), (128, 1, 1));
+        // 2. Per-bin mean & inv-std
+        enc.set_pipeline(&e.pipes.mel_stats);
+        enc.set_buffer(&e.mel_buf, 0, 0);
+        enc.set_buffer(&e.mel_stats_buf, 0, 1);
+        let t_i32 = valid_frames as i32;
+        enc.set_bytes(&t_i32, 2);
+        enc.set_bytes(&NORM_EPS, 3);
+        enc.dispatch_threadgroups((128, 1, 1), (256, 1, 1));
+
+        // 3. Subsampler (threadgroup-tiled conv0 -> dw1 -> pw1 -> dw2 -> pw2 -> out)
+        // Buffer aliases: pool_a = sub0|sub1p|sub2p|qkv, pool_b = sub1|sub2|h|g, pool_c = xn|ah|g2|enc
+        enc.set_pipeline(&e.pipes.sub_conv0);
+        enc.set_buffer(&e.mel_buf, 0, 0);
+        enc.set_buffer(wb, off.sub_conv0_w, 1);
+        enc.set_buffer(wb, off.sub_conv0_b, 2);
+        enc.set_buffer(&e.pool_a, 0, 3);
+        let d2: [i32; 2] = [valid_frames as i32, t1 as i32];
+        enc.set_bytes(&d2, 4);
+        enc.set_buffer(&e.mel_stats_buf, 0, 5);
+        enc.dispatch_threadgroups((64, t1, 1), (256, 1, 1));
+
+        // dw1: [t1, 64, 256] -> [t2, 32, 256]
+        enc.set_pipeline(&e.pipes.sub_dw);
+        enc.set_buffer(&e.pool_a, 0, 0);
+        enc.set_buffer(wb, off.sub_dw1_w, 1);
+        enc.set_buffer(wb, off.sub_dw1_b, 2);
+        enc.set_buffer(&e.pool_b, 0, 3);
+        let d3_1: [i32; 4] = [t1 as i32, t2 as i32, 64, 0];
+        enc.set_bytes(&d3_1, 4);
+        enc.dispatch_threads((256, 32, t2), (256, 1, 1));
 
         encode_gemm_i8(
-            &e.pipes.gemm_residual, wb, enc, &e.ah_buf, 0, layer.attn_o, &e.x_buf, 0,
-            t3, d, d, false, true, 1.0,
+            &e.pipes.gemm_silu, wb, &enc, &e.pool_b, 0, off.sub_pw1, &e.pool_a, 0,
+            t2 * 32, 256, 256, false, true, 1.0,
         );
 
-        // Conv Module
-        encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, layer.norm_conv, &e.xn_buf, t3, d, enc_eps);
-        encode_gemm_i8(
-            &e.pipes.gemm_glu, wb, enc, &e.xn_buf, 0, layer.conv_pw1, &e.g_buf, 0,
-            t3, d, d, true, true, 1.0,
-        );
-
-        enc.set_pipeline(&e.pipes.dwconv_silu);
-        enc.set_buffer(&e.g_buf, 0, 0);
-        enc.set_buffer(wb, layer.conv_dw_w, 1);
-        enc.set_buffer(wb, layer.conv_dw_b, 2);
-        enc.set_buffer(&e.g2_buf, 0, 3);
-        enc.set_bytes(&td_dw, 4);
-        enc.dispatch_threads((d, t3.div_ceil(4), 1), (256, 1, 1));
+        // dw2: [t2, 32, 256] -> [t3, 16, 256]
+        enc.set_pipeline(&e.pipes.sub_dw);
+        enc.set_buffer(&e.pool_a, 0, 0);
+        enc.set_buffer(wb, off.sub_dw2_w, 1);
+        enc.set_buffer(wb, off.sub_dw2_b, 2);
+        enc.set_buffer(&e.pool_b, 0, 3);
+        let d3_2: [i32; 4] = [t2 as i32, t3 as i32, 32, 0];
+        enc.set_bytes(&d3_2, 4);
+        enc.dispatch_threads((256, 16, t3), (256, 1, 1));
 
         encode_gemm_i8(
-            &e.pipes.gemm_residual, wb, enc, &e.g2_buf, 0, layer.conv_pw2, &e.x_buf, 0,
-            t3, d, d, false, true, 1.0,
+            &e.pipes.gemm_silu, wb, &enc, &e.pool_b, 0, off.sub_pw2, &e.pool_a, 0,
+            t3 * 16, 256, 256, false, true, 1.0,
         );
 
-        // FF2 (half-step)
-        encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, layer.norm_ff2, &e.xn_buf, t3, d, enc_eps);
+        // sub.out: [t3, 4096] -> x_buf [t3, D] (FP32 residual stream)
         encode_gemm_i8(
-            &e.pipes.gemm_swiglu, wb, enc, &e.xn_buf, 0, layer.ff2_gu, &e.h_buf, 0,
-            t3, f, d, true, true, 1.0,
+            &e.pipes.gemm_float, wb, &enc, &e.pool_a, 0, off.sub_out, &e.x_buf, 0,
+            t3, d, 4096, false, true, 1.0,
         );
-        encode_gemm_i8(
-            &e.pipes.gemm_residual, wb, enc, &e.h_buf, 0, layer.ff2_down, &e.x_buf, 0,
-            t3, d, f, false, true, ff_scale,
-        );
+
+        // 4. Conformer encoder blocks (24 for Nano, 48 for 2B)
+        let t3_i32 = t3 as i32;
+        let td_dw: [i32; 2] = [t3 as i32, d as i32];
+        for layer in &off.enc_layers {
+            // FF1 (half-step)
+            encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, &enc, &e.x_buf, layer.norm_ff1, &e.pool_c, t3, d, enc_eps);
+            encode_gemm_i8(
+                &e.pipes.gemm_swiglu, wb, &enc, &e.pool_c, 0, layer.ff1_gu, &e.pool_b, 0,
+                t3, f, d, true, true, 1.0,
+            );
+            encode_gemm_i8(
+                &e.pipes.gemm_residual, wb, &enc, &e.pool_b, 0, layer.ff1_down, &e.x_buf, 0,
+                t3, d, f, false, true, ff_scale,
+            );
+
+            // Self-Attention
+            encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, &enc, &e.x_buf, layer.norm_attn, &e.pool_c, t3, d, enc_eps);
+            encode_gemm_i8(
+                &e.pipes.gemm_store_nobias, wb, &enc, &e.pool_c, 0, layer.attn_qkv, &e.pool_a, 0,
+                t3, 3 * d, d, false, false, 1.0,
+            );
+
+            enc.set_pipeline(&e.pipes.qk_norm_rope_enc);
+            enc.set_buffer(&e.pool_a, 0, 0);
+            enc.set_buffer(wb, layer.attn_qn, 1);
+            enc.set_buffer(wb, layer.attn_kn, 2);
+            enc.set_buffer(&e.enc_cos, 0, 3);
+            enc.set_buffer(&e.enc_sin, 0, 4);
+            let qkr = QkNormRopeParams {
+                row_stride: (3 * d) as i32,
+                q_heads: enc_heads as i32,
+                k_heads: enc_heads as i32,
+                q_off: 0,
+                k_off: d as i32,
+                pos0: 0,
+                apply_rope: 1,
+                eps: enc_eps,
+            };
+            enc.set_bytes(&qkr, 5);
+            enc.dispatch_threadgroups((t3, 2 * enc_heads, 1), (32, 1, 1));
+
+            enc.set_pipeline(&e.pipes.flash_attn_enc);
+            enc.set_buffer(&e.pool_a, 0, 0);
+            enc.set_buffer(&e.pool_c, 0, 1);
+            enc.set_bytes(&t3_i32, 2);
+            enc.dispatch_threadgroups((t3.div_ceil(32), enc_heads, 1), (128, 1, 1));
+
+            encode_gemm_i8(
+                &e.pipes.gemm_residual, wb, &enc, &e.pool_c, 0, layer.attn_o, &e.x_buf, 0,
+                t3, d, d, false, true, 1.0,
+            );
+
+            // Conv Module
+            encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, &enc, &e.x_buf, layer.norm_conv, &e.pool_c, t3, d, enc_eps);
+            encode_gemm_i8(
+                &e.pipes.gemm_glu, wb, &enc, &e.pool_c, 0, layer.conv_pw1, &e.pool_b, 0,
+                t3, d, d, true, true, 1.0,
+            );
+
+            enc.set_pipeline(&e.pipes.dwconv_silu);
+            enc.set_buffer(&e.pool_b, 0, 0);
+            enc.set_buffer(wb, layer.conv_dw_w, 1);
+            enc.set_buffer(wb, layer.conv_dw_b, 2);
+            enc.set_buffer(&e.pool_c, 0, 3);
+            enc.set_bytes(&td_dw, 4);
+            enc.dispatch_threads((d, t3.div_ceil(4), 1), (256, 1, 1));
+
+            encode_gemm_i8(
+                &e.pipes.gemm_residual, wb, &enc, &e.pool_c, 0, layer.conv_pw2, &e.x_buf, 0,
+                t3, d, d, false, true, 1.0,
+            );
+
+            // FF2 (half-step)
+            encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, &enc, &e.x_buf, layer.norm_ff2, &e.pool_c, t3, d, enc_eps);
+            encode_gemm_i8(
+                &e.pipes.gemm_swiglu, wb, &enc, &e.pool_c, 0, layer.ff2_gu, &e.pool_b, 0,
+                t3, f, d, true, true, 1.0,
+            );
+            encode_gemm_i8(
+                &e.pipes.gemm_residual, wb, &enc, &e.pool_b, 0, layer.ff2_down, &e.x_buf, 0,
+                t3, d, f, false, true, ff_scale,
+            );
+        }
+
+        // 5. Encoder final RMSNorm -> pool_c (enc_buf) [t3, D] (FP16)
+        encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, &enc, &e.x_buf, off.enc_final_norm, &e.pool_c, t3, d, enc_eps);
+        enc.end_encoding();
     }
 
-    // 5. Encoder final RMSNorm -> enc_buf [t3, D] (FP16)
-    encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, off.enc_final_norm, &e.enc_buf, t3, d, enc_eps);
+    // Pass B (Concurrent): All decoder layers' cross.kv GEMMs + optional prompt embed in parallel!
+    {
+        let cenc = cb.concurrent_compute_encoder()?;
+        let dd = dc.hidden_size;
+        let dec_heads = dc.num_attention_heads;
+        let dec_eps = dc.rms_norm_eps as f32;
 
-    // 6. Precompute cross-attention K & V for all decoder layers (encoder_bridge already folded!)
-    let dd = dc.hidden_size;
-    let dec_heads = dc.num_attention_heads;
-    let dec_eps = dc.rms_norm_eps as f32;
-    for dl in &off.dec_layers {
-        encode_gemm_i8(
-            &e.pipes.gemm_store_nobias, wb, enc, &e.enc_buf, 0, dl.cross_kv, &e.cross_kv_buf, dl.cross_kv_byte_off,
-            t3, 2 * dd, d, false, false, 1.0,
-        );
-        enc.set_pipeline(&e.pipes.qk_norm_rope_128);
-        enc.set_buffer(&e.cross_kv_buf, dl.cross_kv_byte_off, 0);
-        enc.set_buffer(wb, dl.cross_kn, 1);
-        enc.set_buffer(wb, dl.cross_kn, 2);
-        enc.set_buffer(&e.dec_cos, 0, 3);
-        enc.set_buffer(&e.dec_sin, 0, 4);
+        for dl in &off.dec_layers {
+            encode_gemm_i8(
+                &e.pipes.gemm_store_nobias, wb, &cenc, &e.pool_c, 0, dl.cross_kv, &e.cross_kv_buf, dl.cross_kv_byte_off,
+                t3, 2 * dd, d, false, false, 1.0,
+            );
+        }
+        if let Some(prompt_rows) = embed_prompt_rows {
+            encode_embed_range_norm0(e, &cenc, 0, prompt_rows);
+        }
+
+        cenc.memory_barrier_buffers();
+
         let qkr = QkNormRopeParams {
             row_stride: (2 * dd) as i32,
             q_heads: 0,
@@ -1198,22 +1516,41 @@ fn encode_encoder_pass(
             apply_rope: 0,
             eps: dec_eps,
         };
-        enc.set_bytes(&qkr, 5);
-        enc.dispatch_threadgroups((t3, dec_heads, 1), (32, 1, 1));
+        for dl in &off.dec_layers {
+            cenc.set_pipeline(&e.pipes.qk_norm_rope_128);
+            cenc.set_buffer(&e.cross_kv_buf, dl.cross_kv_byte_off, 0);
+            cenc.set_buffer(wb, dl.cross_kn, 1);
+            cenc.set_buffer(wb, dl.cross_kn, 2);
+            cenc.set_buffer(&e.dec_cos, 0, 3);
+            cenc.set_buffer(&e.dec_sin, 0, 4);
+            cenc.set_bytes(&qkr, 5);
+            cenc.dispatch_threadgroups((t3, dec_heads, 1), (32, 1, 1));
+        }
+
+        cenc.end_encoding();
     }
 
     Ok(())
 }
 
-fn encode_prompt_embedding(e: &LoadedCohereMetal, enc: &MetalComputeEncoder, rows: usize) {
-    let m_i32 = rows as i32;
-    enc.set_pipeline(&e.pipes.dec_embed);
+/// Embed `rows` tokens starting at `pos0` into `xd_buf` AND fuse Layer-0 `self_norm` into `xdn_buf`.
+fn encode_embed_range_norm0(
+    e: &LoadedCohereMetal,
+    enc: &MetalComputeEncoder,
+    pos0: usize,
+    rows: usize,
+) {
+    let eps = e.cfg.decoder_config.rms_norm_eps as f32;
+    let pm: [i32; 2] = [pos0 as i32, rows as i32];
+    enc.set_pipeline(&e.pipes.dec_embed_range_norm0);
     enc.set_buffer(&e.weights.buffer, e.offsets.dec_embed_f16, 0);
     enc.set_buffer(&e.tokens_buf, 0, 1);
-    enc.set_buffer(&e.xd_buf, 0, 2);
-    enc.set_buffer(&e.state_buf, 0, 3);
-    enc.set_bytes(&m_i32, 4);
-    enc.dispatch_threads((rows * e.cfg.decoder_config.hidden_size, 1, 1), (256, 1, 1));
+    enc.set_buffer(&e.weights.buffer, e.offsets.dec_layers[0].self_norm, 2);
+    enc.set_buffer(&e.xd_buf, 0, 3);
+    enc.set_buffer(&e.xdn_buf, 0, 4);
+    enc.set_bytes(&pm, 5);
+    enc.set_bytes(&eps, 6);
+    enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1252,6 +1589,37 @@ fn encode_gemv_q4(
     enc.dispatch_threadgroups((n.div_ceil(per_tg), 1, 1), (256, 1, 1));
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_gemv_q4_block(
+    pipe: &MetalPipeline,
+    wb: &MetalBuffer,
+    state_buf: &MetalBuffer,
+    enc: &MetalComputeEncoder,
+    mat: Q4MatOffsets,
+    x_buf: &MetalBuffer,
+    out_buf: &MetalBuffer,
+    n: usize,
+    k: usize,
+    rows: usize,
+    eps: f32,
+) {
+    enc.set_pipeline(pipe);
+    enc.set_buffer(wb, mat.q, 0);
+    enc.set_buffer(x_buf, 0, 1);
+    enc.set_buffer(wb, mat.sm, 2);
+    enc.set_buffer(out_buf, 0, 3);
+    let p = GemvParams {
+        n: n as i32,
+        k: k as i32,
+        m: rows as i32,
+        res_scale: 1.0,
+        eps,
+    };
+    enc.set_bytes(&p, 4);
+    enc.set_buffer(state_buf, 0, 5);
+    enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (256, 1, 1));
+}
+
 #[inline]
 fn encode_dec_rmsnorm(
     pipe: &MetalPipeline,
@@ -1274,6 +1642,156 @@ fn encode_dec_rmsnorm(
     enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
 }
 
+/// Run all `dl` decoder layers on a block of `rows <= VERIFY_BLOCK` tokens starting at `pos0`,
+/// reusing Q4 weights across all `rows` tokens! Assumes `xd_buf` and Layer-0 normed `xdn_buf`
+/// are already populated by `encode_embed_range_norm0`.
+fn encode_decoder_block_layers(
+    e: &LoadedCohereMetal,
+    enc: &MetalComputeEncoder,
+    s_len: usize,
+    pos0: usize,
+    rows: usize,
+) {
+    let dc = &e.cfg.decoder_config;
+    let dd = dc.hidden_size;
+    let df = dc.intermediate_size;
+    let qkv_n = (dc.num_attention_heads + 2 * dc.num_key_value_heads) * dc.head_dim;
+    let eps = dc.rms_norm_eps as f32;
+    let s_i32 = s_len as i32;
+    let pm: [i32; 2] = [pos0 as i32, rows as i32];
+    let wb = &e.weights.buffer;
+
+    for (layer_idx, l) in e.offsets.dec_layers.iter().enumerate() {
+        // Layer 0 self_norm is already fused into `dec_embed_range_norm0`!
+        if layer_idx > 0 {
+            encode_dec_rmsnorm(
+                &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+                &e.xd_buf, 0, l.self_norm, &e.xdn_buf, rows, eps,
+            );
+        }
+        encode_gemv_q4_block(
+            &e.pipes.q4_block_store, wb, &e.state_buf, enc, l.self_qkv,
+            &e.xdn_buf, &e.dqkv_buf, qkv_n, dd, rows, eps,
+        );
+
+        enc.set_pipeline(&e.pipes.dec_prep_range);
+        enc.set_buffer(&e.dqkv_buf, 0, 0);
+        enc.set_buffer(wb, l.self_qn, 1);
+        enc.set_buffer(wb, l.self_kn, 2);
+        enc.set_buffer(&e.dec_cos, 0, 3);
+        enc.set_buffer(&e.dec_sin, 0, 4);
+        enc.set_buffer(&e.cache_k_buf, l.cache_byte_off, 5);
+        enc.set_buffer(&e.cache_v_buf, l.cache_byte_off, 6);
+        enc.set_buffer(&e.state_buf, 0, 7);
+        enc.set_bytes(&eps, 8);
+        enc.set_bytes(&pm, 9);
+        enc.dispatch_threadgroups(
+            (dc.num_attention_heads + dc.num_key_value_heads, rows, 1),
+            (32, 1, 1),
+        );
+
+        enc.set_pipeline(&e.pipes.dec_self_attn_range);
+        enc.set_buffer(&e.dqkv_buf, 0, 0);
+        enc.set_buffer(&e.cache_k_buf, l.cache_byte_off, 1);
+        enc.set_buffer(&e.cache_v_buf, l.cache_byte_off, 2);
+        enc.set_buffer(&e.dah_buf, 0, 3);
+        enc.set_buffer(&e.state_buf, 0, 4);
+        enc.set_bytes(&pm, 5);
+        enc.dispatch_threadgroups((dc.num_attention_heads, rows, 1), (256, 1, 1));
+
+        encode_gemv_q4_block(
+            &e.pipes.q4_block_res, wb, &e.state_buf, enc, l.self_o,
+            &e.dah_buf, &e.xd_buf, dd, dd, rows, eps,
+        );
+
+        encode_dec_rmsnorm(
+            &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+            &e.xd_buf, 0, l.cross_norm, &e.xdn_buf, rows, eps,
+        );
+        encode_gemv_q4_block(
+            &e.pipes.q4_block_store, wb, &e.state_buf, enc, l.cross_q,
+            &e.xdn_buf, &e.dq_buf, dd, dd, rows, eps,
+        );
+
+        enc.set_pipeline(&e.pipes.dec_cross_attn);
+        enc.set_buffer(&e.dq_buf, 0, 0);
+        enc.set_buffer(wb, l.cross_qn, 1);
+        enc.set_buffer(&e.cross_kv_buf, l.cross_kv_byte_off, 2);
+        enc.set_buffer(&e.dah_buf, 0, 3);
+        enc.set_buffer(&e.state_buf, 0, 4);
+        enc.set_bytes(&s_i32, 5);
+        enc.set_bytes(&eps, 6);
+        enc.dispatch_threadgroups((dc.num_attention_heads, rows, 1), (512, 1, 1));
+
+        encode_gemv_q4_block(
+            &e.pipes.q4_block_res, wb, &e.state_buf, enc, l.cross_o,
+            &e.dah_buf, &e.xd_buf, dd, dd, rows, eps,
+        );
+
+        encode_dec_rmsnorm(
+            &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+            &e.xd_buf, 0, l.ffn_norm, &e.xdn_buf, rows, eps,
+        );
+        encode_gemv_q4_block(
+            &e.pipes.q4_block_swiglu, wb, &e.state_buf, enc, l.ffn_gu,
+            &e.xdn_buf, &e.dh_buf, df, dd, rows, eps,
+        );
+        encode_gemv_q4_block(
+            &e.pipes.q4_block_res, wb, &e.state_buf, enc, l.ffn_down,
+            &e.dh_buf, &e.xd_buf, dd, df, rows, eps,
+        );
+    }
+}
+
+/// Encode a single parallel verification block (`rows <= VERIFY_BLOCK`) starting at `pos0`,
+/// writing greedy argmax predictions into `pred_tokens_buf[pos0..pos0 + rows]`.
+fn encode_verify_single_block(
+    e: &LoadedCohereMetal,
+    enc: &MetalComputeEncoder,
+    s_len: usize,
+    pos0: usize,
+    rows: usize,
+) {
+    let dc = &e.cfg.decoder_config;
+    let dd = dc.hidden_size;
+    let eps = dc.rms_norm_eps as f32;
+    let wb = &e.weights.buffer;
+    let num_head_blocks = dc.vocab_size.div_ceil(8 * HEAD_GV_ROWS);
+    let num_head_blocks_i32 = num_head_blocks as i32;
+
+    encode_embed_range_norm0(e, enc, pos0, rows);
+    encode_decoder_block_layers(e, enc, s_len, pos0, rows);
+
+    // Final norm + multi-row LM head + parallel argmax reduction for all `rows` tokens
+    encode_dec_rmsnorm(
+        &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+        &e.xd_buf, 0, e.offsets.dec_final_norm, &e.xdn_buf, rows, eps,
+    );
+    enc.set_pipeline(&e.pipes.q4_head_b16);
+    enc.set_buffer(wb, e.offsets.dec_head.q, 0);
+    enc.set_buffer(&e.xdn_buf, 0, 1);
+    enc.set_buffer(wb, e.offsets.dec_head.sm, 2);
+    enc.set_buffer(&e.argmax_partials_buf, 0, 3);
+    let hp = GemvParams {
+        n: dc.vocab_size as i32,
+        k: dd as i32,
+        m: rows as i32,
+        res_scale: 1.0,
+        eps,
+    };
+    enc.set_bytes(&hp, 4);
+    enc.set_bytes(&num_head_blocks_i32, 5);
+    enc.dispatch_threadgroups((num_head_blocks, 1, 1), (256, 1, 1));
+
+    enc.set_pipeline(&e.pipes.dec_argmax_rows);
+    enc.set_buffer(&e.argmax_partials_buf, 0, 0);
+    enc.set_buffer(&e.pred_tokens_buf, 0, 1);
+    // Metal `int3` is 16-byte aligned -> pass 4 x i32!
+    let ap: [i32; 4] = [num_head_blocks_i32, pos0 as i32, rows as i32, 0];
+    enc.set_bytes(&ap, 2);
+    enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+}
+
 fn encode_decoder_steps(
     e: &LoadedCohereMetal,
     enc: &MetalComputeEncoder,
@@ -1293,29 +1811,22 @@ fn encode_decoder_steps(
 
     for step in 0..count {
         let rows = if step == 0 { first_rows } else { 1 };
-        let m_i32 = rows as i32;
-        let is_multi = rows > 1;
-        let p_qkv = if is_multi { &e.pipes.q4_store_multi } else { &e.pipes.q4_store_r2 };
-        let p_cq = if is_multi { &e.pipes.q4_store_multi } else { &e.pipes.q4_store_r1 };
-        let p_res_o = if is_multi { &e.pipes.q4_res_multi } else { &e.pipes.q4_res_r1 };
-        let p_res_down = if is_multi { &e.pipes.q4_res_multi } else { &e.pipes.q4_res_r2 };
-        let p_swiglu = if is_multi { &e.pipes.q4_swiglu_multi } else { &e.pipes.q4_swiglu_r2 };
-        let gv_qkv = if is_multi { 1 } else { 2 };
-        let gv_swiglu = if is_multi { 1 } else { 2 };
-        let gv_down = if is_multi { 1 } else { 2 };
+        if rows > 1 {
+            encode_decoder_block_layers(e, enc, s_len, 0, rows);
+        } else {
+            for (layer_idx, l) in e.offsets.dec_layers.iter().enumerate() {
+                // Layer 0 self_norm is fused directly inside `dec_embed_range_norm0` and `dec_next_reduced`!
+                if layer_idx > 0 {
+                    encode_dec_rmsnorm(
+                        &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+                        &e.xd_buf, 0, l.self_norm, &e.xdn_buf, 1, eps,
+                    );
+                }
+                encode_gemv_q4(
+                    &e.pipes.q4_store_r2, wb, &e.state_buf, enc, l.self_qkv,
+                    &e.xdn_buf, 0, &e.dqkv_buf, qkv_n, dd, 1, 2, 0, eps,
+                );
 
-        for l in &e.offsets.dec_layers {
-            // Self-attention QKV (dec_rmsnorm -> hot L1 half[1024] -> Q4 GEMV)
-            encode_dec_rmsnorm(
-                &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
-                &e.xd_buf, 0, l.self_norm, &e.xdn_buf, rows, eps,
-            );
-            encode_gemv_q4(
-                p_qkv, wb, &e.state_buf, enc, l.self_qkv,
-                &e.xdn_buf, 0, &e.dqkv_buf, qkv_n, dd, rows, gv_qkv, 0, eps,
-            );
-
-            if rows == 1 {
                 enc.set_pipeline(&e.pipes.dec_self_attn_one);
                 enc.set_buffer(&e.dqkv_buf, 0, 0);
                 enc.set_buffer(wb, l.self_qn, 1);
@@ -1328,79 +1839,49 @@ fn encode_decoder_steps(
                 enc.set_bytes(&eps, 8);
                 enc.set_buffer(&e.dah_buf, 0, 9);
                 enc.dispatch_threadgroups((dc.num_attention_heads, 1, 1), (256, 1, 1));
-            } else {
-                enc.set_pipeline(&e.pipes.dec_prep);
-                enc.set_buffer(&e.dqkv_buf, 0, 0);
-                enc.set_buffer(wb, l.self_qn, 1);
-                enc.set_buffer(wb, l.self_kn, 2);
-                enc.set_buffer(&e.dec_cos, 0, 3);
-                enc.set_buffer(&e.dec_sin, 0, 4);
-                enc.set_buffer(&e.cache_k_buf, l.cache_byte_off, 5);
-                enc.set_buffer(&e.cache_v_buf, l.cache_byte_off, 6);
-                enc.set_buffer(&e.state_buf, 0, 7);
-                enc.set_bytes(&eps, 8);
-                enc.set_bytes(&m_i32, 9);
-                enc.dispatch_threadgroups(
-                    (dc.num_attention_heads + dc.num_key_value_heads, rows, 1),
-                    (32, 1, 1),
+
+                encode_gemv_q4(
+                    &e.pipes.q4_res_r1, wb, &e.state_buf, enc, l.self_o,
+                    &e.dah_buf, 0, &e.xd_buf, dd, dd, 1, 1, 0, eps,
                 );
 
-                enc.set_pipeline(&e.pipes.dec_self_attn);
-                enc.set_buffer(&e.dqkv_buf, 0, 0);
-                enc.set_buffer(&e.cache_k_buf, l.cache_byte_off, 1);
-                enc.set_buffer(&e.cache_v_buf, l.cache_byte_off, 2);
+                encode_dec_rmsnorm(
+                    &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+                    &e.xd_buf, 0, l.cross_norm, &e.xdn_buf, 1, eps,
+                );
+                encode_gemv_q4(
+                    &e.pipes.q4_store_r1, wb, &e.state_buf, enc, l.cross_q,
+                    &e.xdn_buf, 0, &e.dq_buf, dd, dd, 1, 1, 0, eps,
+                );
+
+                enc.set_pipeline(&e.pipes.dec_cross_attn);
+                enc.set_buffer(&e.dq_buf, 0, 0);
+                enc.set_buffer(wb, l.cross_qn, 1);
+                enc.set_buffer(&e.cross_kv_buf, l.cross_kv_byte_off, 2);
                 enc.set_buffer(&e.dah_buf, 0, 3);
                 enc.set_buffer(&e.state_buf, 0, 4);
-                enc.set_bytes(&m_i32, 5);
-                enc.dispatch_threadgroups((dc.num_attention_heads, rows, 1), (256, 1, 1));
+                enc.set_bytes(&s_i32, 5);
+                enc.set_bytes(&eps, 6);
+                enc.dispatch_threadgroups((dc.num_attention_heads, 1, 1), (512, 1, 1));
+
+                encode_gemv_q4(
+                    &e.pipes.q4_res_r1, wb, &e.state_buf, enc, l.cross_o,
+                    &e.dah_buf, 0, &e.xd_buf, dd, dd, 1, 1, 0, eps,
+                );
+
+                encode_dec_rmsnorm(
+                    &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+                    &e.xd_buf, 0, l.ffn_norm, &e.xdn_buf, 1, eps,
+                );
+                encode_gemv_q4(
+                    &e.pipes.q4_swiglu_r2, wb, &e.state_buf, enc, l.ffn_gu,
+                    &e.xdn_buf, 0, &e.dh_buf, df, dd, 1, 2, 0, eps,
+                );
+                encode_gemv_q4(
+                    &e.pipes.q4_res_r2, wb, &e.state_buf, enc, l.ffn_down,
+                    &e.dh_buf, 0, &e.xd_buf, dd, df, 1, 2, 0, eps,
+                );
             }
-
-            // Self-attention output projection + residual add
-            encode_gemv_q4(
-                p_res_o, wb, &e.state_buf, enc, l.self_o,
-                &e.dah_buf, 0, &e.xd_buf, dd, dd, rows, 1, 0, eps,
-            );
-
-            // Cross-attention Q
-            encode_dec_rmsnorm(
-                &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
-                &e.xd_buf, 0, l.cross_norm, &e.xdn_buf, rows, eps,
-            );
-            encode_gemv_q4(
-                p_cq, wb, &e.state_buf, enc, l.cross_q,
-                &e.xdn_buf, 0, &e.dq_buf, dd, dd, rows, 1, 0, eps,
-            );
-
-            // Cross-attention Flash-Decoding (16 simdgroups = 512 threads per head)
-            enc.set_pipeline(&e.pipes.dec_cross_attn);
-            enc.set_buffer(&e.dq_buf, 0, 0);
-            enc.set_buffer(wb, l.cross_qn, 1);
-            enc.set_buffer(&e.cross_kv_buf, l.cross_kv_byte_off, 2);
-            enc.set_buffer(&e.dah_buf, 0, 3);
-            enc.set_buffer(&e.state_buf, 0, 4);
-            enc.set_bytes(&s_i32, 5);
-            enc.set_bytes(&eps, 6);
-            enc.dispatch_threadgroups((dc.num_attention_heads, rows, 1), (512, 1, 1));
-
-            // Cross-attention output projection + residual add
-            encode_gemv_q4(
-                p_res_o, wb, &e.state_buf, enc, l.cross_o,
-                &e.dah_buf, 0, &e.xd_buf, dd, dd, rows, 1, 0, eps,
-            );
-
-            // FFN SwiGLU + down residual
-            encode_dec_rmsnorm(
-                &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
-                &e.xd_buf, 0, l.ffn_norm, &e.xdn_buf, rows, eps,
-            );
-            encode_gemv_q4(
-                p_swiglu, wb, &e.state_buf, enc, l.ffn_gu,
-                &e.xdn_buf, 0, &e.dh_buf, df, dd, rows, gv_swiglu, 0, eps,
-            );
-            encode_gemv_q4(
-                p_res_down, wb, &e.state_buf, enc, l.ffn_down,
-                &e.dh_buf, 0, &e.xd_buf, dd, df, rows, gv_down, 0, eps,
-            );
         }
 
         // Tied LM head on last row: dec_rmsnorm -> gemv_q4_head_r8 (256 partial argmax blocks)
@@ -1425,7 +1906,7 @@ fn encode_decoder_steps(
         enc.set_buffer(&e.state_buf, 0, 5);
         enc.dispatch_threadgroups((num_head_blocks, 1, 1), (256, 1, 1));
 
-        // Global argmax reduction over 256 partials + EOS check + next token embedding load
+        // Global argmax reduction + EOS check + next token embedding + fused Layer-0 self_norm!
         enc.set_pipeline(&e.pipes.dec_next_reduced);
         enc.set_buffer(&e.argmax_partials_buf, 0, 0);
         enc.set_buffer(&e.tokens_buf, 0, 1);
@@ -1433,6 +1914,9 @@ fn encode_decoder_steps(
         enc.set_bytes(&num_head_blocks_i32, 3);
         enc.set_buffer(wb, e.offsets.dec_embed_f16, 4);
         enc.set_buffer(&e.xd_buf, 0, 5);
+        enc.set_buffer(wb, e.offsets.dec_layers[0].self_norm, 6);
+        enc.set_buffer(&e.xdn_buf, 0, 7);
+        enc.set_bytes(&eps, 8);
         enc.dispatch_threadgroups((1, 1, 1), (1024, 1, 1));
     }
 }
@@ -1503,6 +1987,24 @@ mod tests {
     }
 
     #[test]
+    fn prefix_hint_matches_growing_clip_and_rejects_different_audio() {
+        let prompt = vec![1, 2, 3, 4, 5, 6];
+        let generated = vec![10, 20, 30];
+        let audio_a: Vec<f32> = (0..32_000).map(|i| (i as f32 * 0.01).sin()).collect();
+        let mut audio_a_longer = audio_a.clone();
+        audio_a_longer.extend((32_000..48_000).map(|i| (i as f32 * 0.01).cos()));
+        let audio_a_trimmed = audio_a[..24_000].to_vec();
+        let audio_b: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.02 + 1.0).cos()).collect();
+
+        let hint = PrefixHint::from_run(prompt.clone(), generated, &audio_a);
+        assert!(hint.matches(&prompt, &audio_a_longer));
+        assert!(hint.matches(&prompt, &audio_a_trimmed));
+        assert!(!hint.matches(&prompt, &audio_b));
+        assert!(!hint.matches(&[1, 2, 3, 4, 5, 99], &audio_a_longer));
+        assert!(!hint.matches(&prompt, &audio_a[..8_000]));
+    }
+
+    #[test]
     fn metal4_kernels_compile_and_run_smoke() {
         // Skip gracefully if running inside a GPU-less sandbox (e.g., CI without Metal access).
         let Ok(mut ctx) = MetalContext::new() else {
@@ -1510,10 +2012,18 @@ mod tests {
         };
         let _ = ctx.pipeline("fft_mel_frames", &[], &[]).expect("fft_mel_frames");
         let _ = ctx.pipeline("mel_norm_stats", &[], &[]).expect("mel_norm_stats");
+        let _ = ctx.pipeline("sub_conv0", &[], &[]).expect("sub_conv0");
         let _ = ctx.pipeline("flash_attn_enc_96", &[], &[]).expect("flash_attn_enc_96");
         let _ = ctx.pipeline("flash_attn_enc_160", &[], &[]).expect("flash_attn_enc_160");
         let _ = ctx.pipeline("gemv_q4_head_r8", &[], &[(2, true)]).expect("gemv_q4_head_r8");
+        let _ = ctx.pipeline("gemv_q4_block16", &[(0, EPI_STORE)], &[(2, true)]).expect("gemv_q4_block16");
+        let _ = ctx.pipeline("gemv_q4_head_b16", &[], &[]).expect("gemv_q4_head_b16");
+        let _ = ctx.pipeline("dec_embed_range_norm0", &[], &[]).expect("dec_embed_range_norm0");
+        let _ = ctx.pipeline("dec_prep_range", &[], &[]).expect("dec_prep_range");
+        let _ = ctx.pipeline("dec_self_attn_range", &[], &[]).expect("dec_self_attn_range");
+        let _ = ctx.pipeline("dec_argmax_rows", &[], &[]).expect("dec_argmax_rows");
         let _ = ctx.pipeline("dec_rmsnorm", &[], &[]).expect("dec_rmsnorm");
+        let _ = ctx.pipeline("dec_next_reduced", &[], &[]).expect("dec_next_reduced");
         let _ = ctx.pipeline("pack_bf16_to_i8", &[], &[]).expect("pack_bf16_to_i8");
         let _ = ctx.pipeline("pack_bf16_to_q4", &[], &[]).expect("pack_bf16_to_q4");
 
@@ -1524,6 +2034,7 @@ mod tests {
             && default_dir.join("tokenizer.json").exists()
         {
             let mut engine = load_cohere_metal(&default_dir).expect("load_cohere_metal");
+            dispatch_gpu_clock_warmup(&engine).expect("gpu warmup");
             let dummy_audio = vec![0.005_f32; 16_000];
             let opts = TranscribeOptions {
                 language: Some("ja".to_string()),
@@ -1568,6 +2079,12 @@ mod tests {
                 t_load.elapsed().as_secs_f64() * 1000.0,
                 engine.weights.index.total_bytes as f64 / (1024.0 * 1024.0)
             );
+            let tw = Instant::now();
+            dispatch_gpu_clock_warmup(&engine).expect("gpu clock warmup");
+            println!("[METAL4 {label}] warmup_gpu: {:.1} ms", tw.elapsed().as_secs_f64() * 1000.0);
+
+            let mut cold_ja25_text = String::new();
+            let mut ja25_samples = Vec::new();
             for (cname, path, lang) in clips {
                 let bytes = std::fs::read(path).expect("read wav");
                 let samples = decode_wav_to_f32(&bytes).expect("decode wav");
@@ -1577,16 +2094,90 @@ mod tests {
                     is_provisional: false,
                 };
                 if cname == "ja_6.8s" {
+                    engine.prefix_hint = None;
                     let _ = run_inference(&mut engine, &samples, &opts, &|| false).expect("warmup");
                 }
+                engine.prefix_hint = None;
                 let t0 = Instant::now();
                 let text = run_inference(&mut engine, &samples, &opts, &|| false).expect("infer");
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let dur = samples.len() as f64 / 16000.0;
                 println!(
-                    "[METAL4 {label}] {cname} ({dur:.2}s): {ms:.1} ms ({:.1}x RTF) => {text}",
+                    "[METAL4 {label}] {cname} ({dur:.2}s) COLD: {ms:.1} ms ({:.1}x RTF) => {text}",
                     (dur * 1000.0) / ms
                 );
+                if cname == "ja_25.0s" {
+                    cold_ja25_text = text;
+                    ja25_samples = samples;
+                }
+            }
+
+            // Lossless Speculative Prefix Verification benchmark + BIT-EXACT parity check!
+            // 1) Exact 25.0s checkpoint benchmark (apples-to-apples with Phase 1) + 22s -> 25s boundary!
+            if ja25_samples.len() >= 25 * 16_000 {
+                let opts_ja = TranscribeOptions {
+                    language: Some("ja".to_string()),
+                    output_mode: "clean".to_string(),
+                    is_provisional: false,
+                };
+                let clip_25s = &ja25_samples[..25 * 16_000];
+                engine.prefix_hint = None;
+                let t_c25 = Instant::now();
+                let txt_c25 = run_inference(&mut engine, clip_25s, &opts_ja, &|| false)
+                    .expect("cold 25s");
+                let ms_c25 = t_c25.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "[METAL4 {label}] ja_25.0s (25.00s) COLD: {ms_c25:.1} ms ({:.1}x RTF)",
+                    25000.0 / ms_c25
+                );
+
+                // Simulate 22.0s live preview -> 25.0s checkpoint commit
+                engine.prefix_hint = None;
+                let _ = run_inference(&mut engine, &clip_25s[..22 * 16_000], &opts_ja, &|| false)
+                    .expect("prefix 22s");
+                let t_v25 = Instant::now();
+                let txt_v25 = run_inference(&mut engine, clip_25s, &opts_ja, &|| false)
+                    .expect("verified 22s->25s");
+                let ms_v25 = t_v25.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "[METAL4 {label}] ja_22s->25s BOUNDARY VERIFIED: {ms_v25:.1} ms ({:.1}x RTF) exact_match={}",
+                    25000.0 / ms_v25,
+                    txt_v25 == txt_c25
+                );
+                assert_eq!(
+                    txt_v25, txt_c25,
+                    "22s->25s prefix verification MUST match cold 25s decode bit-for-bit!"
+                );
+
+                // Full 35s clip: 25s -> 35s and 35s -> 35s (100% verify)
+                engine.prefix_hint = None;
+                let _ = run_inference(&mut engine, &ja25_samples[..25 * 16_000], &opts_ja, &|| false)
+                    .expect("prefix 25s");
+                let t_ver = Instant::now();
+                let txt_ver = run_inference(&mut engine, &ja25_samples, &opts_ja, &|| false)
+                    .expect("verified 35s");
+                let ms_ver = t_ver.elapsed().as_secs_f64() * 1000.0;
+                let dur = ja25_samples.len() as f64 / 16000.0;
+                println!(
+                    "[METAL4 {label}] ja_25s->35s VERIFIED: {ms_ver:.1} ms ({:.1}x RTF) exact_match={}",
+                    (dur * 1000.0) / ms_ver,
+                    txt_ver == cold_ja25_text
+                );
+                assert_eq!(
+                    txt_ver, cold_ja25_text,
+                    "Lossless prefix verification MUST match cold greedy decode bit-for-bit!"
+                );
+
+                let t_full = Instant::now();
+                let txt_full = run_inference(&mut engine, &ja25_samples, &opts_ja, &|| false)
+                    .expect("full verified 35s");
+                let ms_full = t_full.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "[METAL4 {label}] ja_35s->35s 100%_VERIFIED: {ms_full:.1} ms ({:.1}x RTF) exact_match={}",
+                    (dur * 1000.0) / ms_full,
+                    txt_full == cold_ja25_text
+                );
+                assert_eq!(txt_full, cold_ja25_text);
             }
         }
     }

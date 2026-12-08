@@ -6,10 +6,11 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDataType,
-    MTLDevice, MTLFunctionConstantValues, MTLLanguageVersion, MTLLibrary, MTLMathMode,
-    MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLDispatchType,
+    MTLFunctionConstantValues, MTLLanguageVersion, MTLLibrary, MTLMathMode, MTLResourceOptions,
+    MTLSize,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -92,6 +93,14 @@ impl MetalCommandBuffer {
             .raw
             .computeCommandEncoder()
             .context("Failed to create MTLComputeCommandEncoder")?;
+        Ok(MetalComputeEncoder { raw: enc })
+    }
+
+    pub fn concurrent_compute_encoder(&self) -> Result<MetalComputeEncoder> {
+        let enc = self
+            .raw
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .context("Failed to create concurrent MTLComputeCommandEncoder")?;
         Ok(MetalComputeEncoder { raw: enc })
     }
 
@@ -179,6 +188,11 @@ impl MetalComputeEncoder {
     }
 
     #[inline]
+    pub fn memory_barrier_buffers(&self) {
+        self.raw.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+
+    #[inline]
     pub fn end_encoding(self) {
         self.raw.endEncoding();
     }
@@ -238,7 +252,22 @@ impl MetalContext {
         let raw = self
             .device
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
-            .with_context(|| format!("Failed to allocate Metal buffer ({len} bytes)"))?;
+            .with_context(|| format!("Failed to allocate shared Metal buffer ({len} bytes)"))?;
+        Ok(MetalBuffer {
+            raw,
+            len,
+            _backing: None,
+        })
+    }
+
+    /// Allocate a GPU-only `StorageModePrivate` Metal buffer (enables hardware compression,
+    /// avoids CPU cache coherency overhead).
+    pub fn alloc_private_buffer(&self, byte_len: usize) -> Result<MetalBuffer> {
+        let len = byte_len.max(16);
+        let raw = self
+            .device
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModePrivate)
+            .with_context(|| format!("Failed to allocate private Metal buffer ({len} bytes)"))?;
         Ok(MetalBuffer {
             raw,
             len,

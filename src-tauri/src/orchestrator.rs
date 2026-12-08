@@ -780,6 +780,14 @@ impl AppOrchestrator {
             return;
         }
 
+        // Wake Apple GPU clocks immediately on hotkey press and start a fresh prefix-hint session
+        // so the very first live preview avoids the cold-clock penalty.
+        {
+            let asr = self.asr.read().clone();
+            asr.reset_session_hint();
+            asr.warmup_gpu();
+        }
+
         // Cancel any in-flight LLM generation immediately (enables interruption during Editing or Polishing).
         if let Some(cancel) = self.active_llm_cancel.lock().take() {
             cancel.store(true, Ordering::SeqCst);
@@ -1183,6 +1191,7 @@ impl AppOrchestrator {
                                 }
                                 self.emit_hud();
                                 if already_covered {
+                                    asr.reset_session_hint();
                                     info!(
                                         chunk_idx,
                                         samples = seg_samples.len(),

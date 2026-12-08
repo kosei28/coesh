@@ -47,6 +47,13 @@ pub trait AsrProvider: Send + Sync {
     /// checkpoint commit or push-to-talk release never waits behind stale preview work.
     fn cancel_provisional(&self) {}
 
+    /// Fire-and-forget tiny GPU compute burst on hotkey press to bring Apple GPU out of
+    /// idle low-clock state before the first transcription runs.
+    fn warmup_gpu(&self) {}
+
+    /// Clear any cached prefix-verification hint when starting a new utterance/segment.
+    fn reset_session_hint(&self) {}
+
     async fn transcribe(
         &self,
         wav_bytes: Vec<u8>,
