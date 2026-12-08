@@ -32,23 +32,28 @@ function formatBytes(bytes: number): string {
 function statusLabel(item: ModelDownloadItem): string {
   switch (item.status) {
     case "ready":
-      return "ダウンロード済み";
+      return "準備完了";
     case "downloading": {
       const pct =
         item.totalBytes > 0
-          ? Math.min(100, Math.round((item.downloadedBytes / item.totalBytes) * 100))
+          ? Math.min(
+              100,
+              Math.round((item.downloadedBytes / item.totalBytes) * 100),
+            )
           : 0;
       const speed =
-        item.speedBps > 0 ? ` ・ ${(item.speedBps / (1024 * 1024)).toFixed(1)} MB/s` : "";
-      return `${pct}% (${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}${speed})`;
+        item.speedBps > 0
+          ? ` ・ ${(item.speedBps / (1024 * 1024)).toFixed(1)} MB/s`
+          : "";
+      return `${pct}%  ${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}${speed}`;
     }
     case "verifying":
-      return "SHA-256 検証中...";
+      return "検証中…";
     case "error":
-      return "エラー";
+      return "中断";
     default:
       return item.downloadedBytes > 0
-        ? `一時停止中 (${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)})`
+        ? `途中まで取得済み (${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)})`
         : `約 ${formatBytes(item.totalBytes)}`;
   }
 }
@@ -81,11 +86,50 @@ export function SetupDialog() {
     () => setup().phase === "downloading" || setup().phase === "loading",
   );
 
+  const isReady = createMemo(
+    () => setup().phase === "ready" && !setup().needsDownload,
+  );
+
   const remainingBytes = createMemo(() =>
     setup()
       .models.filter((m) => m.status !== "ready")
       .reduce((acc, m) => acc + Math.max(0, m.totalBytes - m.downloadedBytes), 0),
   );
+
+  const headerCopy = createMemo(() => {
+    switch (setup().phase) {
+      case "downloading":
+        return {
+          title: "モデルをダウンロード中",
+          subtitle:
+            "公式リポジトリから取得しています。途中で閉じても次回から途中再開できます。",
+        };
+      case "loading":
+        return {
+          title: "モデルを初期化中",
+          subtitle:
+            "ダウンロードが完了しました。初回ロードを行っています…",
+        };
+      case "ready":
+        return {
+          title: "準備ができました",
+          subtitle:
+            "すべての公式モデルがローカルに揃いました。以降は完全オフラインで動作します。",
+        };
+      case "error":
+        return {
+          title: "ダウンロードが中断されました",
+          subtitle:
+            "取得済みのデータは保持されています。ネットワークを確認して再試行してください。",
+        };
+      default:
+        return {
+          title: "モデルのダウンロード",
+          subtitle:
+            "初回のみ以下の公式モデルをローカルに保存します。取得後はネットワーク不要で動作します。",
+        };
+    }
+  });
 
   const handleDownload = async () => {
     const next = await startModelDownload();
@@ -97,13 +141,13 @@ export function SetupDialog() {
       class={css({
         width: "100%",
         height: "100%",
-        bg: "#12151C",
+        bg: "surface.panel",
         color: "fg.primary",
-        padding: "22px 24px 20px",
+        padding: "24px 24px 20px",
         display: "flex",
         flexDirection: "column",
         justifyContent: "space-between",
-        gap: "14px",
+        gap: "16px",
         userSelect: "none",
       })}
     >
@@ -111,38 +155,61 @@ export function SetupDialog() {
         class={css({
           display: "flex",
           flexDirection: "column",
-          gap: "12px",
+          gap: "14px",
         })}
       >
+        {/* Phase-aware header */}
         <header
           class={css({
             display: "flex",
             flexDirection: "column",
-            gap: "4px",
+            gap: "5px",
           })}
         >
-          <h1
+          <div
             class={css({
-              fontSize: "17px",
-              fontWeight: "700",
-              letterSpacing: "-0.01em",
-              color: "fg.primary",
+              display: "flex",
+              alignItems: "center",
+              gap: "8px",
             })}
           >
-            ローカルモデルのダウンロード確認
-          </h1>
+            <Show when={isReady()}>
+              <span
+                aria-hidden="true"
+                class={css({
+                  width: "8px",
+                  height: "8px",
+                  borderRadius: "pill",
+                  bg: "accent.success",
+                  flexShrink: 0,
+                })}
+              />
+            </Show>
+            <h1
+              class={css({
+                fontSize: "17px",
+                fontWeight: "700",
+                letterSpacing: "-0.015em",
+                color: "fg.primary",
+                margin: 0,
+              })}
+            >
+              {headerCopy().title}
+            </h1>
+          </div>
           <p
             class={css({
               fontSize: "12.5px",
               lineHeight: "1.55",
               color: "fg.muted",
+              margin: 0,
             })}
           >
-            Koe は組み込みのネイティブ Metal ランタイム（Candle / llama.cpp）で完全オフライン動作します。
-            初回のみ以下の公式モデルをダウンロードしますか？
+            {headerCopy().subtitle}
           </p>
         </header>
 
+        {/* Official model cards */}
         <div
           class={css({
             display: "flex",
@@ -163,63 +230,36 @@ export function SetupDialog() {
               return (
                 <section
                   class={css({
-                    padding: "11px 13px",
-                    borderRadius: "12px",
+                    padding: "12px 14px",
+                    borderRadius: "card",
                     bg: "surface.inset",
                     borderWidth: "1px",
                     borderStyle: "solid",
                     borderColor: "surface.insetBorder",
                     display: "flex",
                     flexDirection: "column",
-                    gap: "6px",
+                    gap: "7px",
                   })}
                 >
                   <div
                     class={css({
                       display: "flex",
-                      alignItems: "center",
+                      alignItems: "baseline",
                       justifyContent: "space-between",
-                      gap: "8px",
+                      gap: "10px",
                     })}
                   >
                     <div
                       class={css({
                         display: "flex",
-                        alignItems: "center",
-                        gap: "7px",
+                        alignItems: "baseline",
+                        gap: "8px",
                         minWidth: 0,
                       })}
                     >
                       <span
                         class={css({
-                          fontSize: "10px",
-                          fontWeight: "700",
-                          padding: "1.5px 6px",
-                          borderRadius: "pill",
-                          borderWidth: "1px",
-                          borderStyle: "solid",
-                          flexShrink: 0,
-                        })}
-                        style={{
-                          "background-color":
-                            item.id === "asr"
-                              ? "var(--colors-accent-dictate-soft)"
-                              : "var(--colors-accent-edit-soft)",
-                          "border-color":
-                            item.id === "asr"
-                              ? "var(--colors-accent-dictate-border)"
-                              : "var(--colors-accent-edit-border)",
-                          color:
-                            item.id === "asr"
-                              ? "var(--colors-accent-dictate)"
-                              : "var(--colors-accent-edit)",
-                        }}
-                      >
-                        {item.id.toUpperCase()}
-                      </span>
-                      <span
-                        class={css({
-                          fontSize: "13px",
+                          fontSize: "13.5px",
                           fontWeight: "600",
                           color: "fg.primary",
                           whiteSpace: "nowrap",
@@ -229,19 +269,31 @@ export function SetupDialog() {
                       >
                         {item.name}
                       </span>
+                      <span
+                        class={css({
+                          fontSize: "11px",
+                          color: "fg.subtle",
+                          flexShrink: 0,
+                        })}
+                      >
+                        {item.role}
+                      </span>
                     </div>
 
                     <span
                       class={css({
                         fontSize: "11px",
                         fontFamily: "mono",
+                        fontVariantNumeric: "tabular-nums",
                         flexShrink: 0,
                       })}
                       style={{
                         color:
                           item.status === "ready"
                             ? "var(--colors-accent-success)"
-                            : "var(--colors-fg-muted)",
+                            : item.status === "error"
+                              ? "var(--colors-accent-error)"
+                              : "var(--colors-fg-muted)",
                       }}
                     >
                       {statusLabel(item)}
@@ -250,25 +302,15 @@ export function SetupDialog() {
 
                   <div
                     class={css({
-                      fontSize: "11px",
+                      fontFamily: "mono",
+                      fontSize: "10.5px",
                       color: "fg.subtle",
-                      display: "flex",
-                      justifyContent: "space-between",
-                      gap: "8px",
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
                     })}
                   >
-                    <span>{item.role}</span>
-                    <span
-                      class={css({
-                        fontFamily: "mono",
-                        fontSize: "10.5px",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      })}
-                    >
-                      {item.repo}
-                    </span>
+                    {item.repo}
                   </div>
 
                   <Show
@@ -283,12 +325,12 @@ export function SetupDialog() {
                       value={item.status === "verifying" ? undefined : pct()}
                       min={0}
                       max={100}
-                      aria-label={`${item.name} download progress`}
+                      aria-label={`${item.name} の進捗`}
                     >
                       <ProgressTrack
                         class={css({
                           width: "100%",
-                          height: "5px",
+                          height: "4px",
                           borderRadius: "pill",
                           bg: "rgba(255, 255, 255, 0.08)",
                           overflow: "hidden",
@@ -318,16 +360,17 @@ export function SetupDialog() {
           </For>
         </div>
 
+        {/* Error banner */}
         <Show when={setup().errorMessage}>
           {(err) => (
             <div
               class={css({
-                padding: "8px 10px",
-                borderRadius: "8px",
+                padding: "9px 11px",
+                borderRadius: "9px",
                 bg: "accent.errorSoft",
                 color: "accent.error",
                 fontSize: "11.5px",
-                lineHeight: "1.45",
+                lineHeight: "1.5",
                 wordBreak: "break-word",
               })}
             >
@@ -336,34 +379,38 @@ export function SetupDialog() {
           )}
         </Show>
 
-        <Show when={setup().phase === "loading"}>
+        {/* Quick usage note shown only after completion (window stays open until user closes it) */}
+        <Show when={isReady()}>
           <div
             class={css({
+              padding: "10px 12px",
+              borderRadius: "10px",
+              bg: "accent.successSoft",
+              borderWidth: "1px",
+              borderStyle: "solid",
+              borderColor: "rgba(52, 211, 153, 0.24)",
               fontSize: "12px",
-              color: "accent.dictate",
+              lineHeight: "1.6",
+              color: "fg.primary",
+              display: "flex",
+              flexDirection: "column",
+              gap: "2px",
             })}
           >
-            ダウンロード完了！組み込みランタイムを初期化しています...
-          </div>
-        </Show>
-
-        <Show when={setup().phase === "ready" && !setup().needsDownload}>
-          <div
-            class={css({
-              fontSize: "12px",
-              color: "accent.success",
-            })}
-          >
-            すべてのモデルの準備が完了しました。右 ⌥ Option 長押しで使えます。
+            <div>右 ⌥ Option 長押しで音声入力、テキスト選択中の長押しで AI 編集ができます。</div>
+            <div class={css({ fontSize: "11px", color: "fg.muted" })}>
+              設定やモデルの確認はメニューバーの Koe アイコンからいつでも開けます。
+            </div>
           </div>
         </Show>
       </div>
 
+      {/* Footer */}
       <div
         class={css({
           display: "flex",
           flexDirection: "column",
-          gap: "10px",
+          gap: "12px",
         })}
       >
         <Separator
@@ -381,7 +428,7 @@ export function SetupDialog() {
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            gap: "10px",
+            gap: "12px",
           })}
         >
           <span
@@ -389,11 +436,15 @@ export function SetupDialog() {
               fontSize: "11px",
               color: "fg.subtle",
               fontFamily: "mono",
+              fontVariantNumeric: "tabular-nums",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
             })}
           >
             {remainingBytes() > 0
-              ? `合計ダウンロード容量: 約 ${formatBytes(remainingBytes())}`
-              : "保存先: Application Support/com.koe.app/models"}
+              ? `残り 約 ${formatBytes(remainingBytes())}`
+              : "Application Support/com.koe.app/models"}
           </span>
 
           <div
@@ -401,52 +452,75 @@ export function SetupDialog() {
               display: "flex",
               alignItems: "center",
               gap: "8px",
+              flexShrink: 0,
             })}
           >
-            <Button
-              disabled={isWorking()}
-              onClick={() => void dismissSetup()}
-              class={css({
-                padding: "7px 12px",
-                borderRadius: "8px",
-                fontSize: "12.5px",
-                fontWeight: "500",
-                bg: "surface.inset",
-                borderWidth: "1px",
-                borderStyle: "solid",
-                borderColor: "surface.insetBorder",
-                color: "fg.muted",
-                cursor: "pointer",
-                _hover: { bg: "rgba(255, 255, 255, 0.1)" },
-                _disabled: { opacity: "0.45", cursor: "not-allowed" },
-              })}
+            <Show
+              when={!isReady()}
+              fallback={
+                <Button
+                  onClick={() => void dismissSetup()}
+                  class={css({
+                    padding: "7px 16px",
+                    borderRadius: "8px",
+                    fontSize: "12.5px",
+                    fontWeight: "600",
+                    bg: "accent.success",
+                    color: "#09100E",
+                    border: "none",
+                    cursor: "pointer",
+                    _hover: { opacity: "0.92" },
+                  })}
+                >
+                  使い始める
+                </Button>
+              }
             >
-              {setup().needsDownload ? "今はスキップ" : "閉じる"}
-            </Button>
+              <Button
+                disabled={isWorking()}
+                onClick={() => void dismissSetup()}
+                class={css({
+                  padding: "7px 12px",
+                  borderRadius: "8px",
+                  fontSize: "12.5px",
+                  fontWeight: "500",
+                  bg: "surface.inset",
+                  borderWidth: "1px",
+                  borderStyle: "solid",
+                  borderColor: "surface.insetBorder",
+                  color: "fg.muted",
+                  cursor: "pointer",
+                  _hover: { bg: "rgba(255, 255, 255, 0.1)" },
+                  _disabled: { opacity: "0.4", cursor: "not-allowed" },
+                })}
+              >
+                あとで
+              </Button>
 
-            <Show when={setup().needsDownload}>
               <Button
                 disabled={isWorking()}
                 onClick={handleDownload}
                 pendingAnnouncement="モデルをダウンロードしています"
                 class={css({
-                  padding: "7px 14px",
+                  padding: "7px 15px",
                   borderRadius: "8px",
                   fontSize: "12.5px",
                   fontWeight: "600",
                   bg: "accent.dictate",
-                  color: "#0A0D12",
+                  color: "#081018",
                   border: "none",
                   cursor: "pointer",
                   _hover: { opacity: "0.92" },
-                  _disabled: { opacity: "0.55", cursor: "not-allowed" },
+                  _disabled: { opacity: "0.5", cursor: "not-allowed" },
                 })}
               >
                 {setup().phase === "error"
-                  ? "再試行する"
-                  : isWorking()
-                    ? "ダウンロード中..."
-                    : "ダウンロードして開始"}
+                  ? "再試行"
+                  : setup().phase === "loading"
+                    ? "初期化中…"
+                    : setup().phase === "downloading"
+                      ? "ダウンロード中…"
+                      : "ダウンロードを開始"}
               </Button>
             </Show>
           </div>

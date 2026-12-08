@@ -5,7 +5,9 @@ use crate::audio::capture::AudioCapture;
 use crate::audio::vad::{NaturalSegmenter, SegmentEvent};
 use crate::config::{save_config, AppConfig, InputConfig, ShortcutConfig};
 use crate::llm::{build_llm_provider, EditRequest, EditTurn, LlmProvider};
-use crate::macos::hotkey::{HotkeyEvent, INTERCEPT_ESC_ONLY, INTERCEPT_NONE, INTERCEPT_REVIEW};
+use crate::macos::hotkey::{
+    HotkeyEvent, INTERCEPT_ESC_ONLY, INTERCEPT_NONE, INTERCEPT_REVIEW, INTERCEPT_VOICE_INPUT,
+};
 use crate::macos::overlay::{hide_overlay, show_overlay_without_focus};
 use crate::macos::paste::insert_text_into_active_field;
 use crate::macos::permissions::{check_permissions, PermissionStatus};
@@ -102,6 +104,9 @@ pub struct AppOrchestrator {
     active_session: Mutex<Option<ActiveSession>>,
     active_llm_cancel: parking_lot::Mutex<Option<Arc<AtomicBool>>>,
     pending_edit: parking_lot::Mutex<Option<PendingEditSession>>,
+    /// Unpolished dictation transcript held while `HudPhase::Polishing` is running, so pressing
+    /// the shortcut again during polishing preserves the pre-polish text and appends new speech.
+    in_flight_polish_source: parking_lot::Mutex<Option<String>>,
     key_intercept: Arc<AtomicU8>,
     session_seq: AtomicU64,
 }
@@ -143,6 +148,7 @@ impl AppOrchestrator {
             active_session: Mutex::new(None),
             active_llm_cancel: parking_lot::Mutex::new(None),
             pending_edit: parking_lot::Mutex::new(None),
+            in_flight_polish_source: parking_lot::Mutex::new(None),
             key_intercept: Arc::new(AtomicU8::new(INTERCEPT_NONE)),
             session_seq: AtomicU64::new(0),
         })
@@ -181,6 +187,14 @@ impl AppOrchestrator {
         if let Some(win) = self.app.get_webview_window("setup") {
             let _ = win.hide();
         }
+    }
+
+    pub async fn confirm_edit(self: &Arc<Self>) {
+        self.on_confirm_edit().await;
+    }
+
+    pub async fn cancel_edit(self: &Arc<Self>) {
+        self.on_cancel_edit().await;
     }
 
     /// Start downloading all missing embedded models after explicit user confirmation.
@@ -232,9 +246,8 @@ impl AppOrchestrator {
                         st.needs_download = false;
                     }
                     orch.emit_setup();
-
-                    tokio::time::sleep(Duration::from_millis(900)).await;
-                    orch.dismiss_setup_window();
+                    // Keep the setup window open in Ready state so the user can review completion
+                    // and dismiss it explicitly.
                 }
                 Err(err) => {
                     error!("Model download failed: {err:#}");
@@ -403,14 +416,22 @@ impl AppOrchestrator {
             return;
         }
 
-        // Cancel any in-flight LLM generation immediately (enables mid-edit interruption via shortcut).
+        // Cancel any in-flight LLM generation immediately (enables interruption during Editing or Polishing).
         if let Some(cancel) = self.active_llm_cancel.lock().take() {
             cancel.store(true, Ordering::SeqCst);
         }
 
+        // If the user starts holding the shortcut again while post-dictation polishing is running,
+        // preserve the unpolished transcript and continue dictating on top of it.
+        let carried_dictation = self.in_flight_polish_source.lock().take();
+
         // If we already have an AI edit session open (either in Reviewing OR interrupted mid-Editing),
         // pressing the shortcut again starts a follow-up edit preserving the in-HUD history.
-        let mut existing_edit = self.pending_edit.lock().take();
+        let mut existing_edit = if carried_dictation.is_some() {
+            None
+        } else {
+            self.pending_edit.lock().take()
+        };
         if let Some(ref mut pending) = existing_edit {
             if let Some(interrupted_inst) = pending.in_flight_instruction.take() {
                 let partial = self.hud.read().llm_output.trim().to_string();
@@ -423,8 +444,9 @@ impl AppOrchestrator {
             }
         }
 
-        let (mode, selected_text, hud_preview_selection) = if let Some(ref pending) = existing_edit
-        {
+        let (mode, selected_text, hud_preview_selection) = if carried_dictation.is_some() {
+            (SessionMode::Dictate, None, None)
+        } else if let Some(ref pending) = existing_edit {
             let preview = if pending.current_draft.is_empty() {
                 pending.original_text.clone()
             } else {
@@ -449,20 +471,17 @@ impl AppOrchestrator {
             (m, sel.clone(), sel)
         };
 
-        self.key_intercept.store(
-            if mode == SessionMode::Edit {
-                INTERCEPT_ESC_ONLY
-            } else {
-                INTERCEPT_NONE
-            },
-            Ordering::Release,
-        );
+        // Capture keyboard input (including Escape to cancel) while voice input is active so
+        // stray keys or Escape never reach the foreground app or disturb focus.
+        self.key_intercept
+            .store(INTERCEPT_VOICE_INPUT, Ordering::Release);
 
         info!(
             seq,
             ?mode,
             has_selection = selected_text.is_some(),
             is_followup = existing_edit.is_some(),
+            carried_dictation = carried_dictation.is_some(),
             "Push-to-talk started"
         );
 
@@ -486,7 +505,7 @@ impl AppOrchestrator {
             hud.phase = HudPhase::Listening;
             hud.mode = mode;
             hud.audio_level = 0.0;
-            hud.committed_text.clear();
+            hud.committed_text = carried_dictation.clone().unwrap_or_default();
             hud.provisional_text.clear();
             hud.selected_text = hud_preview_selection;
             hud.llm_output.clear();
@@ -498,8 +517,17 @@ impl AppOrchestrator {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let orch = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            orch.run_session(seq, mode, selected_text, existing_edit, cfg, audio_rx, stop_rx)
-                .await;
+            orch.run_session(
+                seq,
+                mode,
+                selected_text,
+                existing_edit,
+                carried_dictation,
+                cfg,
+                audio_rx,
+                stop_rx,
+            )
+            .await;
         });
 
         *session_guard = Some(ActiveSession {
@@ -535,13 +563,14 @@ impl AppOrchestrator {
         if let Some(cancel) = self.active_llm_cancel.lock().take() {
             cancel.store(true, Ordering::SeqCst);
         }
+        self.in_flight_polish_source.lock().take();
         let active = self.active_session.lock().await.take();
         if let Some(ActiveSession { _capture, stop_tx }) = active {
             drop(_capture);
             let _ = stop_tx.send(());
         }
         let had_pending = self.pending_edit.lock().take().is_some();
-        info!(had_pending, "Cancelled AI edit (Escape)");
+        info!(had_pending, "Cancelled session (Escape)");
         self.hide_overlay_now();
     }
 
@@ -567,6 +596,7 @@ impl AppOrchestrator {
         mode: SessionMode,
         selected_text: Option<String>,
         existing_edit: Option<PendingEditSession>,
+        carried_dictation: Option<String>,
         cfg: AppConfig,
         mut audio_rx: mpsc::UnboundedReceiver<Vec<f32>>,
         mut stop_rx: oneshot::Receiver<()>,
@@ -575,7 +605,11 @@ impl AppOrchestrator {
         let llm = self.llm.read().clone();
 
         let mut segmenter = NaturalSegmenter::new(cfg.vad.clone());
-        let committed_segments = Arc::new(Mutex::new(Vec::<String>::new()));
+        let initial_segments = match carried_dictation {
+            Some(prev) if !prev.trim().is_empty() => vec![prev],
+            _ => Vec::new(),
+        };
+        let committed_segments = Arc::new(Mutex::new(initial_segments));
         let segment_epoch = Arc::new(AtomicU64::new(0));
         let last_provisional_samples = Arc::new(AtomicUsize::new(0));
         let provisional_busy = Arc::new(AtomicBool::new(false));
@@ -793,8 +827,9 @@ impl AppOrchestrator {
             && cfg.llm.polish_dictation
             && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
 
-        // In normal dictation mode (no LLM polish), close the floating HUD immediately on release.
+        // In normal dictation mode (no LLM polish), release key capture and close HUD immediately.
         if mode == SessionMode::Dictate && !will_polish_dictation {
+            self.key_intercept.store(INTERCEPT_NONE, Ordering::Release);
             self.hide_overlay_now();
         } else {
             self.hud.write().audio_level = 0.0;
@@ -896,6 +931,11 @@ impl AppOrchestrator {
                 let text_to_insert = if will_polish_dictation {
                     let cancel = Arc::new(AtomicBool::new(false));
                     *self.active_llm_cancel.lock() = Some(Arc::clone(&cancel));
+                    // Keep the unpolished transcript available in case the user holds the
+                    // shortcut again mid-polish to continue speaking.
+                    *self.in_flight_polish_source.lock() = Some(final_transcript.clone());
+                    self.key_intercept
+                        .store(INTERCEPT_VOICE_INPUT, Ordering::Release);
                     {
                         let mut hud = self.hud.write();
                         hud.visible = true;
@@ -909,7 +949,7 @@ impl AppOrchestrator {
 
                     let req = EditRequest {
                         selected_text: final_transcript.clone(),
-                        instruction: "音声認識の生テキストから、文脈と音の近さをもとに話者が意図した文章を自然に復元してください。誤変換・音韻的な聞き間違いの補正、句読点や記号の追加・削除、意図しない言い淀みの整理を行いつつ、話し言葉の文体やニュアンスは維持してください。".to_string(),
+                        instruction: "元の入力内容や語順・話し言葉の雰囲気をそのまま維持しつつ、明らかな音声認識ミス・誤変換の修正と、意味を変えない自然な句読点・記号の調整だけを行ってください。接続詞を補ったり、別の意図のまとまりを読点（、）で無理に一文へ繋いだりせず、不完全な文でも意味の切れ目では句点（。）で区切って構いません。".to_string(),
                         system_prompt: cfg.llm.polish_system_prompt.clone(),
                         temperature: 0.1,
                         reasoning: false,
@@ -938,6 +978,8 @@ impl AppOrchestrator {
                     {
                         return;
                     }
+                    self.in_flight_polish_source.lock().take();
+                    self.key_intercept.store(INTERCEPT_NONE, Ordering::Release);
                     let polished = match res {
                         Ok(res) if !res.replacement_text.trim().is_empty() => res.replacement_text,
                         Ok(_) => final_transcript,
@@ -949,6 +991,7 @@ impl AppOrchestrator {
                     self.hide_overlay_now();
                     polished
                 } else {
+                    self.key_intercept.store(INTERCEPT_NONE, Ordering::Release);
                     final_transcript
                 };
 

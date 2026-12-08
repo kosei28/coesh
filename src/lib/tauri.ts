@@ -97,3 +97,18 @@ export async function dismissSetup(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("dismiss_setup");
 }
+
+export async function confirmEdit(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("confirm_edit");
+}
+
+export async function cancelEdit(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("cancel_edit");
+}
+
+export async function resizeOverlay(height: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("resize_overlay", { height });
+}

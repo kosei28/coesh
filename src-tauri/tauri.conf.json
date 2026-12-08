@@ -16,8 +16,8 @@
       {
         "label": "overlay",
         "title": "Koe",
-        "width": 540,
-        "height": 200,
+        "width": 512,
+        "height": 96,
         "resizable": false,
         "fullscreen": false,
         "decorations": false,
@@ -34,7 +34,7 @@
         "title": "Koe — モデルのセットアップ",
         "url": "index.html?view=setup",
         "width": 520,
-        "height": 420,
+        "height": 468,
         "resizable": false,
         "center": true,
         "visible": false

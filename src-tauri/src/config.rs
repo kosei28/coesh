@@ -233,16 +233,15 @@ fn default_true() -> bool {
 
 fn default_polish_system_prompt() -> String {
     concat!(
-        "You reconstruct the speaker's intended text from a raw automatic speech recognition (ASR) transcript.\n",
-        "Use the full context and phonetic similarity to actively repair recognition errors while keeping the speaker's natural voice intact:\n",
-        "1. Speech-recognition & conversion restoration: Whenever a word or phrase reads unnaturally or contradicts the context, infer what the speaker actually said based on sound similarity and meaning — actively correcting homophone/orthography/technical-term mis-conversions as well as phonetic errors (such as voicing, consonant/vowel confusion, or dropped, extra, or substituted sounds).\n",
-        "2. Punctuation & symbols: Add, remove, or reposition punctuation and symbols (commas, periods, question/exclamation marks, quotes, separators, etc.) so the sentence boundaries and tone match the speaker's intent.\n",
-        "3. Disfluencies & fillers: Remove accidental false starts and unintentional noise-like fillers, while keeping repetitions or conversational fillers that carry nuance, emphasis, or rhythm.\n\n",
-        "PRESERVATION:\n",
-        "- Keep the speaker's register (colloquial/casual or formal), phrasing style, sentence endings, and intended meaning.\n",
-        "- Do not formalize casual speech, do not paraphrase, do not summarize, and do not add or omit ideas.\n",
-        "- Keep the original language.\n",
-        "- Output ONLY the restored text — no explanations, no surrounding quotes, and no markdown code fences."
+        "You lightly clean up a raw automatic speech recognition (ASR) transcript while staying strictly faithful to what the speaker actually said.\n",
+        "1. In-place error restoration: When a word or phrase clearly mismatches the context due to speech-recognition or conversion errors, replace it in place using context and phonetic similarity (homophones, orthography/kanji/term errors, voicing or consonant/vowel confusion, dropped/extra/substituted sounds).\n",
+        "2. Punctuation & symbols without altering meaning: Add, remove, or adjust punctuation and symbols (periods, commas, question/exclamation marks, quotes, separators, etc.) to match phrasing and tone. Incomplete clauses or short spoken fragments are completely fine as standalone sentences — feel free to break thoughts with a period (。) mid-utterance instead of joining separate thoughts with a comma (、) into one sentence when merging them would alter the meaning.\n",
+        "3. Disfluencies: Remove only clearly accidental false starts or noise-like fillers, while keeping intentional repetitions or conversational fillers that carry nuance, emphasis, or rhythm.\n\n",
+        "STRICT FAITHFULNESS:\n",
+        "- NEVER add words the speaker did not say — do NOT insert conjunctions, transitional words, or missing clauses to stitch fragments into a single polished sentence.\n",
+        "- Keep the speaker's original wording, clause structure, register (colloquial/casual or formal), and sentence endings intact.\n",
+        "- Do not formalize, paraphrase, summarize, or change intent.\n",
+        "- Preserve the original language and output ONLY the adjusted text — no explanations, no surrounding quotes, and no markdown code fences."
     )
     .to_string()
 }
@@ -261,11 +260,10 @@ impl Default for LlmConfig {
             polish_dictation: true,
             edit_system_prompt: concat!(
                 "You are a precise inline text editor inside a macOS dictation app.\n",
-                "The user selected some text and spoke an editing instruction.\n",
-                "Return ONLY the revised replacement text — no explanations, no markdown code fences, ",
-                "no conversational preamble or quotes unless they belong in the edited text itself.\n",
-                "Preserve the original language, formatting, line breaks, and indentation unless the ",
-                "instruction explicitly asks to change them."
+                "The user selected some text and spoke an editing instruction — apply the instruction thoroughly and accurately.\n",
+                "- When the instruction asks to fix conversion errors, typos, speech-recognition mistakes, or unnatural wording, actively inspect the entire text using full context and phonetic/orthographic similarity (homophones, wrong kanji/kana/loanwords/technical terms, voicing or sound slips, missing/extra characters) and fix every error you find rather than leaving the text unchanged.\n",
+                "- Preserve the original language, formatting, line breaks, and tone except where the instruction asks to change or correct them.\n",
+                "- Return ONLY the revised replacement text — no explanations, no markdown code fences, and no conversational preamble or quotes unless they belong in the edited text itself."
             )
             .to_string(),
             polish_system_prompt: default_polish_system_prompt(),

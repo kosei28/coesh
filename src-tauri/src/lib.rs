@@ -9,7 +9,7 @@ pub mod tray;
 
 use crate::config::{config_path, load_or_create_config, AppConfig};
 use crate::macos::hotkey::{spawn_hotkey_listener, HotkeyEvent};
-use crate::macos::overlay::configure_non_activating_overlay;
+use crate::macos::overlay::{configure_non_activating_overlay, resize_overlay_height};
 use crate::macos::permissions::{request_permissions, PermissionStatus};
 use crate::models::SetupState;
 use crate::orchestrator::{AppOrchestrator, HudState, SystemStatus};
@@ -47,6 +47,25 @@ fn start_model_download(state: State<'_, AppState>) -> Result<SetupState, String
 #[tauri::command]
 fn dismiss_setup(state: State<'_, AppState>) {
     state.orchestrator.dismiss_setup_window();
+}
+
+#[tauri::command]
+async fn confirm_edit(state: State<'_, AppState>) -> Result<(), String> {
+    state.orchestrator.confirm_edit().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn cancel_edit(state: State<'_, AppState>) -> Result<(), String> {
+    state.orchestrator.cancel_edit().await;
+    Ok(())
+}
+
+#[tauri::command]
+fn resize_overlay(app: tauri::AppHandle, height: f64) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        resize_overlay_height(&win, height);
+    }
 }
 
 #[tauri::command]
@@ -194,6 +213,9 @@ pub fn run() {
             get_setup_state,
             start_model_download,
             dismiss_setup,
+            confirm_edit,
+            cancel_edit,
+            resize_overlay,
             get_config,
             update_config,
             get_system_status,

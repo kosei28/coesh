@@ -133,8 +133,8 @@ pub fn build_setup_state(asr_cfg: &AsrConfig, llm_cfg: &LlmConfig) -> SetupState
         };
         models.push(ModelDownloadItem {
             id: "asr".to_string(),
-            name: "Cohere Transcribe 2 Nano (公式)".to_string(),
-            role: "音声認識 (ASR / Metal)".to_string(),
+            name: "Cohere Transcribe 2 Nano".to_string(),
+            role: "音声認識".to_string(),
             repo: OFFICIAL_COHERE_REPO.to_string(),
             status: if ready {
                 ModelItemStatus::Ready
@@ -159,9 +159,9 @@ pub fn build_setup_state(asr_cfg: &AsrConfig, llm_cfg: &LlmConfig) -> SetupState
         };
         models.push(ModelDownloadItem {
             id: "llm".to_string(),
-            name: "Gemma 4 E4B QAT (Google 公式)".to_string(),
-            role: "選択テキストの AI 編集 (LLM / Metal)".to_string(),
-            repo: format!("{OFFICIAL_GEMMA_REPO} / {OFFICIAL_GEMMA_GGUF_FILE}"),
+            name: "Gemma 4 E4B QAT".to_string(),
+            role: "文章整形・AI 編集".to_string(),
+            repo: OFFICIAL_GEMMA_REPO.to_string(),
             status: if ready {
                 ModelItemStatus::Ready
             } else {

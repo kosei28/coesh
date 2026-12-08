@@ -29,21 +29,31 @@ export default defineConfig({
     "*, *::before, *::after": {
       boxSizing: "border-box",
     },
+    "*::-webkit-scrollbar": {
+      width: "5px",
+    },
+    "*::-webkit-scrollbar-track": {
+      background: "transparent",
+    },
+    "*::-webkit-scrollbar-thumb": {
+      background: "rgba(255, 255, 255, 0.16)",
+      borderRadius: "9999px",
+    },
   },
   theme: {
     extend: {
       keyframes: {
         pulseDot: {
           "0%, 100%": { opacity: "1", transform: "scale(1)" },
-          "50%": { opacity: "0.45", transform: "scale(0.82)" },
+          "50%": { opacity: "0.42", transform: "scale(0.84)" },
         },
-        shimmerText: {
-          "0%, 100%": { opacity: "0.62" },
-          "50%": { opacity: "0.95" },
+        indeterminateSlide: {
+          "0%": { transform: "translateX(-110%)" },
+          "100%": { transform: "translateX(260%)" },
         },
         hudEnter: {
-          "0%": { opacity: "0", transform: "translateY(10px) scale(0.97)" },
-          "100%": { opacity: "1", transform: "translateY(0) scale(1)" },
+          "0%": { opacity: "0" },
+          "100%": { opacity: "1" },
         },
       },
       tokens: {
@@ -58,7 +68,7 @@ export default defineConfig({
           },
         },
         radii: {
-          hud: { value: "20px" },
+          hud: { value: "18px" },
           card: { value: "12px" },
           pill: { value: "9999px" },
         },
@@ -66,28 +76,30 @@ export default defineConfig({
       semanticTokens: {
         colors: {
           surface: {
-            hud: { value: "rgba(18, 20, 26, 0.88)" },
-            hudBorder: { value: "rgba(255, 255, 255, 0.14)" },
-            inset: { value: "rgba(255, 255, 255, 0.06)" },
+            hud: { value: "rgba(16, 18, 24, 0.90)" },
+            hudBorder: { value: "rgba(255, 255, 255, 0.13)" },
+            panel: { value: "#11141B" },
+            inset: { value: "rgba(255, 255, 255, 0.055)" },
             insetBorder: { value: "rgba(255, 255, 255, 0.09)" },
           },
           fg: {
             primary: { value: "#F5F7FA" },
-            provisional: { value: "rgba(245, 247, 250, 0.58)" },
-            muted: { value: "rgba(226, 232, 240, 0.56)" },
-            subtle: { value: "rgba(226, 232, 240, 0.38)" },
+            provisional: { value: "rgba(245, 247, 250, 0.72)" },
+            muted: { value: "rgba(226, 232, 240, 0.62)" },
+            subtle: { value: "rgba(226, 232, 240, 0.42)" },
           },
           accent: {
             dictate: { value: "#38BDF8" },
-            dictateSoft: { value: "rgba(56, 189, 248, 0.16)" },
-            dictateBorder: { value: "rgba(56, 189, 248, 0.36)" },
+            dictateSoft: { value: "rgba(56, 189, 248, 0.14)" },
+            dictateBorder: { value: "rgba(56, 189, 248, 0.32)" },
             edit: { value: "#C084FC" },
-            editSoft: { value: "rgba(192, 132, 252, 0.18)" },
-            editBorder: { value: "rgba(192, 132, 252, 0.4)" },
+            editSoft: { value: "rgba(192, 132, 252, 0.14)" },
+            editBorder: { value: "rgba(192, 132, 252, 0.34)" },
             success: { value: "#34D399" },
+            successSoft: { value: "rgba(52, 211, 153, 0.14)" },
             warn: { value: "#FBBF24" },
             error: { value: "#F87171" },
-            errorSoft: { value: "rgba(248, 113, 113, 0.16)" },
+            errorSoft: { value: "rgba(248, 113, 113, 0.14)" },
           },
         },
       },

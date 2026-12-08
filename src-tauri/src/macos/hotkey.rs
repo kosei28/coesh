@@ -6,10 +6,14 @@ use tokio::sync::mpsc;
 
 /// Do not intercept Enter or Escape (normal pass-through).
 pub const INTERCEPT_NONE: u8 = 0;
-/// Intercept Escape only (e.g. during AI editing / edit listening to cancel immediately).
+/// Intercept Escape only (e.g. during AI editing to cancel immediately).
 pub const INTERCEPT_ESC_ONLY: u8 = 1;
 /// Intercept both Enter (confirm edit) and Escape (cancel edit) during AI edit review.
 pub const INTERCEPT_REVIEW: u8 = 2;
+/// Capture keyboard input during active voice input (Listening / Polishing):
+/// Escape cancels the session cleanly without reaching the foreground app, and other
+/// non-shortcut keystrokes are absorbed so background focus is never disturbed.
+pub const INTERCEPT_VOICE_INPUT: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
@@ -40,7 +44,7 @@ pub fn spawn_hotkey_listener(
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{HotkeyEvent, INTERCEPT_ESC_ONLY, INTERCEPT_NONE, INTERCEPT_REVIEW};
+    use super::{HotkeyEvent, INTERCEPT_NONE, INTERCEPT_REVIEW};
     use crate::config::ShortcutConfig;
     use parking_lot::RwLock;
     use std::ffi::c_void;
@@ -145,7 +149,7 @@ mod imp {
         let keycode =
             unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
 
-        // Swallow matching KEY_UP for Enter/Escape consumed during AI edit review
+        // Swallow matching KEY_UP for Enter/Escape consumed during AI edit / voice input
         if event_type == K_CG_EVENT_KEY_UP {
             if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER)
                 && ctx.swallow_return_up.swap(false, Ordering::AcqRel)
@@ -157,30 +161,12 @@ mod imp {
             }
         }
 
-        // Intercept plain Return / Escape according to current AI edit state
-        if event_type == K_CG_EVENT_KEY_DOWN && (flags & NON_SHIFT_MOD_MASK) == 0 {
-            let mode = ctx.intercept_mode.load(Ordering::Acquire);
-            if mode == INTERCEPT_REVIEW
-                && (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER)
-            {
-                ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
-                ctx.swallow_return_up.store(true, Ordering::Release);
-                let _ = ctx.tx.send(HotkeyEvent::ConfirmEdit);
-                return std::ptr::null_mut();
-            }
-            if (mode == INTERCEPT_REVIEW || mode == INTERCEPT_ESC_ONLY)
-                && keycode == KEYCODE_ESCAPE
-            {
-                ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
-                ctx.swallow_escape_up.store(true, Ordering::Release);
-                let _ = ctx.tx.send(HotkeyEvent::CancelEdit);
-                return std::ptr::null_mut();
-            }
-        }
-
-        match shortcut {
+        // First process push-to-talk shortcut state transitions so the shortcut itself always works.
+        let mut is_shortcut_key = false;
+        match &shortcut {
             ShortcutConfig::ModifierOnly { modifier } => {
                 if event_type == K_CG_EVENT_FLAGS_CHANGED && keycode == modifier.keycode() {
+                    is_shortcut_key = true;
                     let device_down = (flags & modifier.device_flag_mask()) != 0;
                     let generic_down = (flags & modifier.generic_flag_mask()) != 0;
                     let now_down = device_down || generic_down;
@@ -201,18 +187,46 @@ mod imp {
                     (flags & m.device_flag_mask()) != 0 || (flags & m.generic_flag_mask()) != 0
                 });
 
-                if event_type == K_CG_EVENT_KEY_DOWN && keycode == target_key && mods_satisfied {
+                if event_type == K_CG_EVENT_KEY_DOWN && keycode == *target_key && mods_satisfied {
+                    is_shortcut_key = true;
                     if !ctx.is_pressed.swap(true, Ordering::SeqCst) {
                         let _ = ctx.tx.send(HotkeyEvent::Pressed);
                     }
-                } else if (event_type == K_CG_EVENT_KEY_UP && keycode == target_key)
+                } else if (event_type == K_CG_EVENT_KEY_UP && keycode == *target_key)
                     || (event_type == K_CG_EVENT_FLAGS_CHANGED && !mods_satisfied)
                 {
+                    if keycode == *target_key {
+                        is_shortcut_key = true;
+                    }
                     if ctx.is_pressed.swap(false, Ordering::SeqCst) {
                         let _ = ctx.tx.send(HotkeyEvent::Released);
                     }
                 }
             }
+        }
+
+        // Intercept keyboard input while the floating HUD is active (`mode != INTERCEPT_NONE`)
+        // so Escape, Enter (in Reviewing), and all other non-shortcut keys are captured by Koe
+        // without reaching the foreground app or disturbing focus/selection.
+        let mode = ctx.intercept_mode.load(Ordering::Acquire);
+        if mode != INTERCEPT_NONE
+            && !is_shortcut_key
+            && (event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP)
+        {
+            if event_type == K_CG_EVENT_KEY_DOWN && (flags & NON_SHIFT_MOD_MASK) == 0 {
+                if mode == INTERCEPT_REVIEW
+                    && (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER)
+                {
+                    ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
+                    ctx.swallow_return_up.store(true, Ordering::Release);
+                    let _ = ctx.tx.send(HotkeyEvent::ConfirmEdit);
+                } else if keycode == KEYCODE_ESCAPE {
+                    ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
+                    ctx.swallow_escape_up.store(true, Ordering::Release);
+                    let _ = ctx.tx.send(HotkeyEvent::CancelEdit);
+                }
+            }
+            return std::ptr::null_mut();
         }
 
         event
