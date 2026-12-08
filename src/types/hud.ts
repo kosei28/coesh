@@ -47,44 +47,47 @@ export const INITIAL_HUD_STATE: HudState = {
   permissionsOk: true,
 };
 
-export type SetupPhase =
-  | "confirm"
-  | "downloading"
-  | "loading"
-  | "ready"
-  | "error";
+export type ModelKind = "asr" | "llm";
 
 export type ModelItemStatus =
-  | "missing"
+  | "not_downloaded"
   | "downloading"
   | "verifying"
   | "ready"
   | "error";
 
-export interface ModelDownloadItem {
+export interface ModelCatalogItem {
   id: string;
+  kind: ModelKind;
+  modelKey: string;
   name: string;
-  role: string;
+  specLabel: string;
+  description: string;
   repo: string;
   status: ModelItemStatus;
   downloadedBytes: number;
   totalBytes: number;
   speedBps: number;
+  errorMessage: string | null;
+  isActive: boolean;
+  isLoading: boolean;
+  isLoaded: boolean;
+  canDelete: boolean;
 }
 
 export interface SetupState {
   needsDownload: boolean;
-  phase: SetupPhase;
-  models: ModelDownloadItem[];
-  errorMessage: string | null;
+  hasActiveDownloads: boolean;
+  models: ModelCatalogItem[];
+  totalDiskBytes: number;
   modelsDir: string;
 }
 
 export const INITIAL_SETUP_STATE: SetupState = {
-  needsDownload: true,
-  phase: "confirm",
+  needsDownload: false,
+  hasActiveDownloads: false,
   models: [],
-  errorMessage: null,
+  totalDiskBytes: 0,
   modelsDir: "",
 };
 
@@ -126,6 +129,7 @@ export interface LlmConfig {
   polish_reasoning: boolean;
   reasoning_budget_tokens: number;
   polish_dictation: boolean;
+  use_surrounding_context: boolean;
   edit_system_prompt: string;
   polish_system_prompt: string;
 }
@@ -182,4 +186,4 @@ export interface SystemStatus {
   configPath: string;
 }
 
-export type SettingsTabId = "general" | "voice" | "models" | "permissions";
+export type SettingsTabId = "general" | "ai" | "models" | "permissions";

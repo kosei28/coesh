@@ -47,6 +47,32 @@ fn start_model_download(state: State<'_, AppState>) -> Result<SetupState, String
 }
 
 #[tauri::command]
+fn download_model(state: State<'_, AppState>, model_id: String) -> Result<SetupState, String> {
+    state.orchestrator.download_model(model_id)
+}
+
+#[tauri::command]
+fn cancel_model_download(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<SetupState, String> {
+    state.orchestrator.cancel_model_download(&model_id)
+}
+
+#[tauri::command]
+async fn delete_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<SetupState, String> {
+    state.orchestrator.delete_model(model_id).await
+}
+
+#[tauri::command]
+fn activate_model(state: State<'_, AppState>, model_id: String) -> Result<AppConfig, String> {
+    state.orchestrator.activate_model(model_id)
+}
+
+#[tauri::command]
 fn dismiss_setup(state: State<'_, AppState>) {
     state.orchestrator.dismiss_setup_window();
 }
@@ -54,6 +80,11 @@ fn dismiss_setup(state: State<'_, AppState>) {
 #[tauri::command]
 fn open_settings_window(state: State<'_, AppState>, tab: Option<String>) {
     state.orchestrator.open_settings_window(tab.as_deref());
+}
+
+#[tauri::command]
+fn settings_window_ready(state: State<'_, AppState>) {
+    state.orchestrator.on_settings_frontend_ready();
 }
 
 #[tauri::command]
@@ -137,6 +168,17 @@ fn open_config_file() -> Result<String, String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_models_dir() -> Result<String, String> {
+    let dir = crate::config::models_base_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    std::process::Command::new("open")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
 }
 
 struct TeeWriter {
@@ -253,8 +295,13 @@ pub fn run() {
             get_hud_state,
             get_setup_state,
             start_model_download,
+            download_model,
+            cancel_model_download,
+            delete_model,
+            activate_model,
             dismiss_setup,
             open_settings_window,
+            settings_window_ready,
             confirm_edit,
             cancel_edit,
             update_overlay_card_rect,
@@ -268,6 +315,7 @@ pub fn run() {
             request_macos_permissions,
             open_macos_permission_settings,
             open_config_file,
+            open_models_dir,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Koe Tauri application");

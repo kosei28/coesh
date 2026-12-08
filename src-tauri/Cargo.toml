@@ -28,9 +28,9 @@ hound = "3"
 dirs = "7"
 uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.13"
-candle-core = { version = "0.11.1", features = ["metal"] }
-candle-nn = { version = "0.11.1", features = ["metal"] }
-rustfft = "6"
+safetensors = "0.8"
+memmap2 = "0.9"
+half = "2.7"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 encoding_rs = "0.8"
 llama-cpp-2 = { version = "0.1.161", features = ["metal"] }
@@ -38,8 +38,9 @@ llama-cpp-2 = { version = "0.1.161", features = ["metal"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDictionary", "NSValue", "NSGeometry"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDictionary", "NSValue", "NSGeometry", "NSError"] }
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSPanel", "NSColor", "NSPasteboard", "NSApplication", "NSRunningApplication", "NSScreen", "NSResponder"] }
+objc2-metal = { version = "0.3", features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLLibrary", "MTLFunctionConstantValues", "MTLTypes", "MTLResource", "MTLDataType"] }
 
 [profile.dev.package."*"]
 opt-level = 3

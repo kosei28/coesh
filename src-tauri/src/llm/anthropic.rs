@@ -109,12 +109,22 @@ impl LlmProvider for AnthropicLlmProvider {
         if req.history.is_empty() {
             messages.push(AnthropicMsg {
                 role: "user",
-                content: build_edit_user_prompt(&req.selected_text, &req.instruction),
+                content: build_edit_user_prompt(
+                    &req.selected_text,
+                    &req.instruction,
+                    req.context_before.as_deref(),
+                    req.context_after.as_deref(),
+                ),
             });
         } else {
             for (idx, turn) in req.history.iter().enumerate() {
                 let user_msg = if idx == 0 {
-                    build_edit_user_prompt(&req.selected_text, &turn.instruction)
+                    build_edit_user_prompt(
+                        &req.selected_text,
+                        &turn.instruction,
+                        req.context_before.as_deref(),
+                        req.context_after.as_deref(),
+                    )
                 } else {
                     build_followup_user_prompt(&turn.instruction)
                 };

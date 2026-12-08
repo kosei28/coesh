@@ -11,14 +11,17 @@ use crate::macos::hotkey::{
 use crate::macos::overlay::{hide_overlay, show_overlay_without_focus};
 use crate::macos::paste::insert_text_into_active_field;
 use crate::macos::permissions::{check_permissions, request_permissions, PermissionStatus};
-use crate::macos::selection::get_selected_text;
+use crate::macos::selection::{get_selected_text, get_surrounding_context, SurroundingContext};
 use crate::models::{
-    build_setup_state, download_asr_model, download_llm_model, is_asr_model_ready,
-    is_llm_model_ready, uses_embedded_asr, uses_embedded_llm, ModelItemStatus, SetupPhase,
-    SetupState, SETUP_EVENT_NAME,
+    asr_model_spec, build_setup_state, delete_catalog_model_files, download_catalog_model,
+    find_asr_spec_by_id, find_llm_spec_by_id, is_asr_model_ready, is_asr_spec_ready,
+    is_catalog_model_ready, is_llm_model_ready, is_llm_spec_ready, llm_model_spec,
+    uses_embedded_asr, uses_embedded_llm, DownloadOutcome, ModelDownloadProgress, ModelItemStatus,
+    ModelRuntimeInfo, SetupState, ASR_MODEL_SPECS, LLM_MODEL_SPECS, SETUP_EVENT_NAME,
 };
 use parking_lot::RwLock;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -99,6 +102,8 @@ struct PendingEditSession {
     turns: Vec<EditTurn>,
     /// Instruction currently streaming when interrupted mid-edit.
     in_flight_instruction: Option<String>,
+    /// Surrounding text captured from the original input field for reference-only context.
+    surrounding_context: Option<SurroundingContext>,
     input_cfg: InputConfig,
 }
 
@@ -109,17 +114,19 @@ pub struct AppOrchestrator {
     asr: RwLock<Arc<dyn AsrProvider>>,
     llm: RwLock<Arc<dyn LlmProvider>>,
     hud: RwLock<HudState>,
-    setup: RwLock<SetupState>,
-    download_running: AtomicBool,
+    model_runtime: parking_lot::Mutex<HashMap<String, ModelRuntimeInfo>>,
+    model_downloads: parking_lot::Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_session: Mutex<Option<ActiveSession>>,
     active_llm_cancel: parking_lot::Mutex<Option<Arc<AtomicBool>>>,
     pending_edit: parking_lot::Mutex<Option<PendingEditSession>>,
-    /// Unpolished dictation transcript held while `HudPhase::Polishing` is running, so pressing
-    /// the shortcut again during polishing preserves the pre-polish text and appends new speech.
-    in_flight_polish_source: parking_lot::Mutex<Option<String>>,
+    /// Unpolished dictation transcript (+ surrounding context) held while `HudPhase::Polishing` is
+    /// running, so pressing the shortcut again during polishing preserves the pre-polish text.
+    in_flight_polish_source: parking_lot::Mutex<Option<(String, Option<SurroundingContext>)>>,
     key_intercept: Arc<AtomicU8>,
     capture_active: Arc<AtomicBool>,
     capture_target: parking_lot::Mutex<Option<String>>,
+    settings_frontend_ready: AtomicBool,
+    pending_settings_open: parking_lot::Mutex<Option<Option<String>>>,
     session_seq: AtomicU64,
 }
 
@@ -132,7 +139,6 @@ impl AppOrchestrator {
         let asr = build_asr_provider(&cfg.asr);
         let llm = build_llm_provider(&cfg.llm);
         let perms = check_permissions();
-        let setup_state = build_setup_state(&cfg.asr, &cfg.llm);
 
         let hud = HudState {
             visible: false,
@@ -160,8 +166,8 @@ impl AppOrchestrator {
             asr: RwLock::new(asr),
             llm: RwLock::new(llm),
             hud: RwLock::new(hud),
-            setup: RwLock::new(setup_state),
-            download_running: AtomicBool::new(false),
+            model_runtime: parking_lot::Mutex::new(HashMap::new()),
+            model_downloads: parking_lot::Mutex::new(HashMap::new()),
             active_session: Mutex::new(None),
             active_llm_cancel: parking_lot::Mutex::new(None),
             pending_edit: parking_lot::Mutex::new(None),
@@ -169,6 +175,8 @@ impl AppOrchestrator {
             key_intercept: Arc::new(AtomicU8::new(INTERCEPT_NONE)),
             capture_active: Arc::new(AtomicBool::new(false)),
             capture_target: parking_lot::Mutex::new(None),
+            settings_frontend_ready: AtomicBool::new(false),
+            pending_settings_open: parking_lot::Mutex::new(None),
             session_seq: AtomicU64::new(0),
         })
     }
@@ -200,14 +208,16 @@ impl AppOrchestrator {
     }
 
     pub fn current_setup_state(&self) -> SetupState {
-        if !self.download_running.load(Ordering::Acquire) {
-            let cfg = self.config.read();
-            *self.setup.write() = build_setup_state(&cfg.asr, &cfg.llm);
-        }
-        self.setup.read().clone()
+        let cfg = self.config.read().clone();
+        let rt = self.model_runtime.lock().clone();
+        build_setup_state(&cfg.asr, &cfg.llm, &rt)
     }
 
     pub fn open_settings_window(&self, tab: Option<&str>) {
+        if !self.settings_frontend_ready.load(Ordering::Acquire) {
+            *self.pending_settings_open.lock() = Some(tab.map(str::to_string));
+            return;
+        }
         let state = self.current_setup_state();
         let _ = self.app.emit(SETUP_EVENT_NAME, state);
         if let Some(target_tab) = tab {
@@ -216,6 +226,24 @@ impl AppOrchestrator {
         if let Some(win) = self.app.get_webview_window("settings") {
             let _ = win.show();
             let _ = win.set_focus();
+        }
+    }
+
+    /// Called by the Settings webview once CSS, fonts, and initial config/status/setup data
+    /// have finished loading and painted, preventing any half-loaded startup flash.
+    pub fn on_settings_frontend_ready(&self) {
+        self.settings_frontend_ready.store(true, Ordering::Release);
+        let pending = self.pending_settings_open.lock().take();
+        if let Some(tab) = pending {
+            let state = self.current_setup_state();
+            let _ = self.app.emit(SETUP_EVENT_NAME, state);
+            if let Some(target_tab) = tab {
+                let _ = self.app.emit(SETTINGS_TAB_EVENT_NAME, target_tab);
+            }
+            if let Some(win) = self.app.get_webview_window("settings") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
         }
     }
 
@@ -237,97 +265,321 @@ impl AppOrchestrator {
         self.on_cancel_edit().await;
     }
 
-    /// Start downloading all missing embedded models after explicit user confirmation.
+    /// Start downloading all missing *active* required models (convenience for first-launch onboarding).
     pub fn start_model_download(self: &Arc<Self>) -> Result<SetupState, String> {
-        if self.download_running.swap(true, Ordering::AcqRel) {
-            return Ok(self.setup.read().clone());
+        let cfg = self.config.read().clone();
+        let mut to_download = Vec::new();
+        if uses_embedded_asr(&cfg.asr) && !is_asr_model_ready(&cfg.asr) {
+            to_download.push(asr_model_spec(&cfg.asr).id.to_string());
+        }
+        if uses_embedded_llm(&cfg.llm) && !is_llm_model_ready(&cfg.llm) {
+            to_download.push(llm_model_spec(&cfg.llm).id.to_string());
+        }
+        for id in to_download {
+            let _ = self.download_model(id)?;
+        }
+        Ok(self.current_setup_state())
+    }
+
+    /// Start or resume downloading an individual model from the catalog without disrupting
+    /// the currently active ASR/LLM runtime.
+    pub fn download_model(self: &Arc<Self>, model_id: String) -> Result<SetupState, String> {
+        let is_known =
+            find_asr_spec_by_id(&model_id).is_some() || find_llm_spec_by_id(&model_id).is_some();
+        if !is_known {
+            return Err(format!("不明なモデル ID です: {model_id}"));
         }
 
         let cfg = self.config.read().clone();
+        if is_catalog_model_ready(&model_id, &cfg.asr, &cfg.llm) {
+            {
+                let mut rt = self.model_runtime.lock();
+                if let Some(entry) = rt.get_mut(&model_id) {
+                    entry.error_message = None;
+                    entry.download = None;
+                }
+            }
+            self.emit_setup();
+            return Ok(self.current_setup_state());
+        }
+
+        let cancel = {
+            let mut active = self.model_downloads.lock();
+            if active.contains_key(&model_id) {
+                return Ok(self.current_setup_state());
+            }
+            let token = Arc::new(AtomicBool::new(false));
+            active.insert(model_id.clone(), Arc::clone(&token));
+            token
+        };
+
+        let initial_state = self.current_setup_state();
+        let (init_done, init_total) = initial_state
+            .models
+            .iter()
+            .find(|m| m.id == model_id)
+            .map(|m| (m.downloaded_bytes, m.total_bytes))
+            .unwrap_or((0, 0));
+
         {
-            let mut st = self.setup.write();
-            *st = build_setup_state(&cfg.asr, &cfg.llm);
-            st.phase = SetupPhase::Downloading;
-            st.error_message = None;
+            let mut rt = self.model_runtime.lock();
+            let entry = rt.entry(model_id.clone()).or_default();
+            entry.error_message = None;
+            entry.download = Some(ModelDownloadProgress {
+                status: ModelItemStatus::Downloading,
+                downloaded_bytes: init_done,
+                total_bytes: init_total,
+                speed_bps: 0,
+            });
         }
         self.emit_setup();
 
         let orch = Arc::clone(self);
+        let id_task = model_id.clone();
         tauri::async_runtime::spawn(async move {
-            let res = orch.run_model_downloads(cfg).await;
-            orch.download_running.store(false, Ordering::Release);
-            match res {
-                Ok(()) => {
+            let client_res = reqwest::Client::builder()
+                .user_agent("Koe/0.1 (macOS)")
+                .build();
+
+            let outcome = match client_res {
+                Ok(client) => {
+                    let orch_p = Arc::clone(&orch);
+                    let id_p = id_task.clone();
+                    let cancel_p = Arc::clone(&cancel);
+                    download_catalog_model(
+                        &client,
+                        &id_task,
+                        &cfg.asr,
+                        &cfg.llm,
+                        &cancel,
+                        move |status, done, total, speed| {
+                            if cancel_p.load(Ordering::Acquire) {
+                                return;
+                            }
+                            orch_p.update_model_progress(&id_p, status, done, total, speed);
+                        },
+                    )
+                    .await
+                }
+                Err(err) => Err(err.into()),
+            };
+
+            // Only remove our own token so a quick cancel+restart can't drop the newer token.
+            {
+                let mut active = orch.model_downloads.lock();
+                if active
+                    .get(&id_task)
+                    .map(|existing| Arc::ptr_eq(existing, &cancel))
+                    .unwrap_or(false)
+                {
+                    active.remove(&id_task);
+                }
+            }
+
+            let was_cancelled = cancel.load(Ordering::Acquire);
+            match outcome {
+                Ok(DownloadOutcome::Completed) => {
                     {
-                        let mut st = orch.setup.write();
-                        st.phase = SetupPhase::Loading;
-                        st.needs_download = false;
+                        let mut rt = orch.model_runtime.lock();
+                        let entry = rt.entry(id_task.clone()).or_default();
+                        entry.download = None;
+                        entry.error_message = None;
                     }
                     orch.emit_setup();
 
-                    // Preload ASR immediately, then warm up LLM in the background
-                    let asr = orch.asr.read().clone();
-                    if let Err(err) = asr.preload().await {
-                        warn!("ASR preload warning after download: {err}");
+                    // Only preload if this model is currently the active ASR or LLM model.
+                    // Downloading a non-active model leaves the active runtime completely untouched!
+                    let current_cfg = orch.config.read().clone();
+                    if uses_embedded_asr(&current_cfg.asr)
+                        && asr_model_spec(&current_cfg.asr).id == id_task
+                    {
+                        orch.preload_active_asr().await;
+                    } else if uses_embedded_llm(&current_cfg.llm)
+                        && llm_model_spec(&current_cfg.llm).id == id_task
+                    {
+                        orch.preload_active_llm().await;
+                    } else {
+                        let _ = orch.system_status().await;
                     }
-                    let llm = orch.llm.read().clone();
-                    let orch_llm = Arc::clone(&orch);
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(err) = llm.preload().await {
-                            warn!("LLM preload warning after download: {err}");
+                }
+                Ok(DownloadOutcome::Cancelled) => {
+                    {
+                        let mut rt = orch.model_runtime.lock();
+                        if let Some(entry) = rt.get_mut(&id_task) {
+                            entry.download = None;
+                            entry.error_message = None;
                         }
-                        let _ = orch_llm.system_status().await;
-                    });
-
-                    let _ = orch.system_status().await;
-                    {
-                        let mut st = orch.setup.write();
-                        st.phase = SetupPhase::Ready;
-                        st.needs_download = false;
                     }
                     orch.emit_setup();
-                    // Keep the setup window open in Ready state so the user can review completion
-                    // and dismiss it explicitly.
                 }
                 Err(err) => {
-                    error!("Model download failed: {err:#}");
-                    {
-                        let mut st = orch.setup.write();
-                        st.phase = SetupPhase::Error;
-                        st.error_message = Some(format!("{err:#}"));
+                    if was_cancelled {
+                        let mut rt = orch.model_runtime.lock();
+                        if let Some(entry) = rt.get_mut(&id_task) {
+                            entry.download = None;
+                            entry.error_message = None;
+                        }
+                    } else {
+                        error!(model_id = %id_task, "Model download failed: {err:#}");
+                        let mut rt = orch.model_runtime.lock();
+                        let entry = rt.entry(id_task.clone()).or_default();
+                        entry.download = None;
+                        entry.error_message = Some(format!("{err:#}"));
                     }
                     orch.emit_setup();
                 }
             }
         });
 
-        Ok(self.setup.read().clone())
+        Ok(self.current_setup_state())
     }
 
-    async fn run_model_downloads(self: &Arc<Self>, cfg: AppConfig) -> anyhow::Result<()> {
-        let client = reqwest::Client::builder()
-            .user_agent("Koe/0.1 (macOS)")
-            .build()?;
+    /// Cooperatively cancel an in-progress per-model download (keeping `.part` for later resume).
+    pub fn cancel_model_download(&self, model_id: &str) -> Result<SetupState, String> {
+        let token = self.model_downloads.lock().remove(model_id);
+        if let Some(cancel) = token {
+            cancel.store(true, Ordering::Release);
+            info!(model_id, "Cancelling model download");
+        }
+        {
+            let mut rt = self.model_runtime.lock();
+            if let Some(entry) = rt.get_mut(model_id) {
+                entry.download = None;
+                entry.error_message = None;
+            }
+        }
+        self.emit_setup();
+        Ok(self.current_setup_state())
+    }
 
-        // 1. Cohere Transcribe 2 Nano ONNX (~459 MiB)
-        if uses_embedded_asr(&cfg.asr) && !is_asr_model_ready(&cfg.asr) {
-            let orch_p = Arc::clone(self);
-            download_asr_model(&client, &cfg.asr, move |status, done, total, speed| {
-                orch_p.update_model_progress("asr", status, done, total, speed);
-            })
-            .await?;
+    /// Delete local files (or partial `.part` cache) for a non-active, non-downloading model.
+    pub async fn delete_model(&self, model_id: String) -> Result<SetupState, String> {
+        if self.model_downloads.lock().contains_key(&model_id) {
+            return Err("ダウンロード中のモデルは削除できません。先にキャンセルしてください。".to_string());
+        }
+        let cfg = self.config.read().clone();
+        let is_active_asr =
+            uses_embedded_asr(&cfg.asr) && asr_model_spec(&cfg.asr).id == model_id;
+        let is_active_llm =
+            uses_embedded_llm(&cfg.llm) && llm_model_spec(&cfg.llm).id == model_id;
+        if is_active_asr || is_active_llm {
+            return Err(
+                "使用中のモデルは削除できません。先に別のモデルへ切り替えてください。".to_string(),
+            );
         }
 
-        // 2. Gemma 4 E4B GGUF (~4.64 GiB)
-        if uses_embedded_llm(&cfg.llm) && !is_llm_model_ready(&cfg.llm) {
-            let orch_p = Arc::clone(self);
-            download_llm_model(&client, &cfg.llm, move |status, done, total, speed| {
-                orch_p.update_model_progress("llm", status, done, total, speed);
-            })
-            .await?;
+        delete_catalog_model_files(&model_id, &cfg.asr, &cfg.llm)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        self.model_runtime.lock().remove(&model_id);
+        self.emit_setup();
+        Ok(self.current_setup_state())
+    }
+
+    /// Switch the active ASR or LLM model to an already-downloaded catalog model.
+    pub fn activate_model(self: &Arc<Self>, model_id: String) -> Result<AppConfig, String> {
+        let mut cfg = self.config.read().clone();
+
+        if let Some(spec) = find_asr_spec_by_id(&model_id) {
+            if !is_asr_spec_ready(spec, &cfg.asr) {
+                return Err(
+                    "未ダウンロードのモデルは選択できません。先にダウンロードしてください。"
+                        .to_string(),
+                );
+            }
+            cfg.asr.model = spec.model_key.to_string();
+            cfg.asr.hf_repo = None;
+            cfg.asr.local_model_dir = None;
+            return self.update_config(cfg).map_err(|e| e.to_string());
         }
 
-        Ok(())
+        if let Some(spec) = find_llm_spec_by_id(&model_id) {
+            if !is_llm_spec_ready(spec, &cfg.llm) {
+                return Err(
+                    "未ダウンロードのモデルは選択できません。先にダウンロードしてください。"
+                        .to_string(),
+                );
+            }
+            cfg.llm.model = spec.model_key.to_string();
+            return self.update_config(cfg).map_err(|e| e.to_string());
+        }
+
+        Err(format!("不明なモデル ID です: {model_id}"))
+    }
+
+    async fn preload_active_asr(self: &Arc<Self>) {
+        let cfg = self.config.read().clone();
+        if !uses_embedded_asr(&cfg.asr) || !is_asr_model_ready(&cfg.asr) {
+            return;
+        }
+        let spec_id = asr_model_spec(&cfg.asr).id.to_string();
+        {
+            let mut rt = self.model_runtime.lock();
+            for spec in ASR_MODEL_SPECS {
+                let entry = rt.entry(spec.id.to_string()).or_default();
+                entry.is_loaded = false;
+                entry.is_loading = spec.id == spec_id;
+            }
+        }
+        self.emit_setup();
+
+        let asr = self.asr.read().clone();
+        let res = asr.preload().await;
+        if let Err(ref err) = res {
+            warn!(model_id = %spec_id, "ASR preload failed: {err}");
+        }
+
+        let still_active = {
+            let cur = self.config.read();
+            uses_embedded_asr(&cur.asr) && asr_model_spec(&cur.asr).id == spec_id
+        };
+        {
+            let mut rt = self.model_runtime.lock();
+            if let Some(entry) = rt.get_mut(&spec_id) {
+                entry.is_loading = false;
+                entry.is_loaded = still_active && res.is_ok();
+            }
+        }
+        self.emit_setup();
+        let _ = self.system_status().await;
+    }
+
+    async fn preload_active_llm(self: &Arc<Self>) {
+        let cfg = self.config.read().clone();
+        if !uses_embedded_llm(&cfg.llm) || !is_llm_model_ready(&cfg.llm) {
+            return;
+        }
+        let spec_id = llm_model_spec(&cfg.llm).id.to_string();
+        {
+            let mut rt = self.model_runtime.lock();
+            for spec in LLM_MODEL_SPECS {
+                let entry = rt.entry(spec.id.to_string()).or_default();
+                entry.is_loaded = false;
+                entry.is_loading = spec.id == spec_id;
+            }
+        }
+        self.emit_setup();
+
+        let llm = self.llm.read().clone();
+        let res = llm.preload().await;
+        if let Err(ref err) = res {
+            warn!(model_id = %spec_id, "LLM preload failed: {err}");
+        }
+
+        let still_active = {
+            let cur = self.config.read();
+            uses_embedded_llm(&cur.llm) && llm_model_spec(&cur.llm).id == spec_id
+        };
+        {
+            let mut rt = self.model_runtime.lock();
+            if let Some(entry) = rt.get_mut(&spec_id) {
+                entry.is_loading = false;
+                entry.is_loaded = still_active && res.is_ok();
+            }
+        }
+        self.emit_setup();
+        let _ = self.system_status().await;
     }
 
     fn update_model_progress(
@@ -339,13 +591,14 @@ impl AppOrchestrator {
         speed: u64,
     ) {
         {
-            let mut st = self.setup.write();
-            if let Some(item) = st.models.iter_mut().find(|m| m.id == model_id) {
-                item.status = status;
-                item.downloaded_bytes = done;
-                item.total_bytes = total;
-                item.speed_bps = speed;
-            }
+            let mut rt = self.model_runtime.lock();
+            let entry = rt.entry(model_id.to_string()).or_default();
+            entry.download = Some(ModelDownloadProgress {
+                status,
+                downloaded_bytes: done,
+                total_bytes: total,
+                speed_bps: speed,
+            });
         }
         self.emit_setup();
     }
@@ -353,18 +606,22 @@ impl AppOrchestrator {
     /// Hot-swap shortcut, ASR provider, and/or LLM provider and persist `config.json`.
     /// Only rebuilds ASR/LLM runtime instances when provider/model/path/endpoint/key actually change,
     /// so tweaking UI, reasoning, prompts, or shortcut settings never drops loaded Metal GPU models.
-    pub fn update_config(&self, new_cfg: AppConfig) -> anyhow::Result<AppConfig> {
+    pub fn update_config(self: &Arc<Self>, new_cfg: AppConfig) -> anyhow::Result<AppConfig> {
         let prev_cfg = self.config.read().clone();
-        save_config(&new_cfg)?;
-        *self.shortcuts.write() = ActiveShortcuts::from_config(&new_cfg);
 
         let asr_runtime_changed = prev_cfg.asr.provider != new_cfg.asr.provider
             || prev_cfg.asr.model != new_cfg.asr.model
             || prev_cfg.asr.local_model_dir != new_cfg.asr.local_model_dir
             || prev_cfg.asr.endpoint != new_cfg.asr.endpoint
             || prev_cfg.asr.api_key != new_cfg.asr.api_key;
-        if asr_runtime_changed {
-            *self.asr.write() = build_asr_provider(&new_cfg.asr);
+        if asr_runtime_changed
+            && uses_embedded_asr(&new_cfg.asr)
+            && !is_asr_model_ready(&new_cfg.asr)
+            && is_asr_model_ready(&prev_cfg.asr)
+        {
+            anyhow::bail!(
+                "選択した音声認識モデルは未ダウンロードです。先にモデルタブからダウンロードしてください。"
+            );
         }
 
         let llm_runtime_changed = prev_cfg.llm.provider != new_cfg.llm.provider
@@ -372,8 +629,39 @@ impl AppOrchestrator {
             || prev_cfg.llm.local_model_path != new_cfg.llm.local_model_path
             || prev_cfg.llm.endpoint != new_cfg.llm.endpoint
             || prev_cfg.llm.api_key != new_cfg.llm.api_key;
+        if llm_runtime_changed
+            && uses_embedded_llm(&new_cfg.llm)
+            && !is_llm_model_ready(&new_cfg.llm)
+            && is_llm_model_ready(&prev_cfg.llm)
+        {
+            anyhow::bail!(
+                "選択した LLM モデルは未ダウンロードです。先にモデルタブからダウンロードしてください。"
+            );
+        }
+
+        save_config(&new_cfg)?;
+        *self.shortcuts.write() = ActiveShortcuts::from_config(&new_cfg);
+        *self.config.write() = new_cfg.clone();
+
+        if asr_runtime_changed {
+            let new_asr = build_asr_provider(&new_cfg.asr);
+            *self.asr.write() = new_asr;
+            if is_asr_model_ready(&new_cfg.asr) {
+                let orch_warm = Arc::clone(self);
+                tauri::async_runtime::spawn(async move {
+                    orch_warm.preload_active_asr().await;
+                });
+            }
+        }
+
         if llm_runtime_changed {
             *self.llm.write() = build_llm_provider(&new_cfg.llm);
+            if is_llm_model_ready(&new_cfg.llm) {
+                let orch_warm = Arc::clone(self);
+                tauri::async_runtime::spawn(async move {
+                    orch_warm.preload_active_llm().await;
+                });
+            }
         }
 
         {
@@ -381,11 +669,9 @@ impl AppOrchestrator {
             hud.shortcut_label = new_cfg.shortcut.display_label();
             hud.asr_model_label = short_asr_label(&new_cfg.asr.model);
             hud.llm_model_label = short_llm_label(&new_cfg.llm.model);
+            hud.asr_ready = is_asr_model_ready(&new_cfg.asr);
+            hud.llm_ready = is_llm_model_ready(&new_cfg.llm);
         }
-        if !self.download_running.load(Ordering::Acquire) {
-            *self.setup.write() = build_setup_state(&new_cfg.asr, &new_cfg.llm);
-        }
-        *self.config.write() = new_cfg.clone();
         self.emit_hud();
         self.emit_setup();
         Ok(new_cfg)
@@ -438,17 +724,16 @@ impl AppOrchestrator {
             }
         });
 
-        // 2. Startup check: register any missing macOS permissions automatically, open the
-        // unified Settings window when configured (or when embedded models are missing),
-        // and preload ready embedded models in the background.
+        // 2. Startup check: register any missing macOS permissions automatically, queue opening
+        // the unified Settings window once the webview finishes painting, and preload ready
+        // embedded models in the background.
         let orch_boot = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(350)).await;
             let perms = request_permissions();
             let cfg = orch_boot.current_config();
             let st = orch_boot.current_setup_state();
             if st.needs_download {
-                info!("Embedded models missing; opening Settings window on Models tab");
+                info!("Embedded models missing; queuing Settings window on Models tab");
                 orch_boot.open_settings_window(Some("models"));
             } else {
                 if cfg.open_settings_on_startup {
@@ -460,20 +745,14 @@ impl AppOrchestrator {
                         };
                     info!(
                         initial_tab,
-                        "Opening Settings window on startup (open_settings_on_startup = true)"
+                        "Queuing Settings window on startup (open_settings_on_startup = true)"
                     );
                     orch_boot.open_settings_window(Some(initial_tab));
                 }
-                let asr = orch_boot.asr.read().clone();
-                if let Err(err) = asr.preload().await {
-                    warn!("Background ASR preload failed: {err}");
-                }
-                let llm = orch_boot.llm.read().clone();
-                if let Err(err) = llm.preload().await {
-                    warn!("Background LLM preload failed: {err}");
-                }
-                let _ = orch_boot.system_status().await;
             }
+            // Preload whichever active embedded models are already downloaded on disk.
+            orch_boot.preload_active_asr().await;
+            orch_boot.preload_active_llm().await;
         });
 
         // 3. Periodic provider health polling
@@ -507,8 +786,12 @@ impl AppOrchestrator {
         }
 
         // If the user starts holding the shortcut again while post-dictation polishing is running,
-        // preserve the unpolished transcript and continue dictating on top of it.
-        let carried_dictation = self.in_flight_polish_source.lock().take();
+        // preserve the unpolished transcript and its surrounding context to continue dictating.
+        let (carried_dictation, carried_context) = match self.in_flight_polish_source.lock().take()
+        {
+            Some((text, ctx)) => (Some(text), ctx),
+            None => (None, None),
+        };
 
         // If we already have an AI edit session open (either in Reviewing OR interrupted mid-Editing),
         // pressing the shortcut again starts a follow-up edit preserving the in-HUD history.
@@ -529,32 +812,42 @@ impl AppOrchestrator {
             }
         }
 
-        let (mode, selected_text, hud_preview_selection) = if carried_dictation.is_some() {
-            (SessionMode::Dictate, None, None)
-        } else if let Some(ref pending) = existing_edit {
-            let preview = if pending.current_draft.is_empty() {
-                pending.original_text.clone()
+        let (mode, selected_text, hud_preview_selection, surrounding_context) =
+            if carried_dictation.is_some() {
+                (SessionMode::Dictate, None, None, carried_context)
+            } else if let Some(ref pending) = existing_edit {
+                let preview = if pending.current_draft.is_empty() {
+                    pending.original_text.clone()
+                } else {
+                    pending.current_draft.clone()
+                };
+                (
+                    SessionMode::Edit,
+                    Some(pending.original_text.clone()),
+                    Some(preview),
+                    pending.surrounding_context.clone(),
+                )
             } else {
-                pending.current_draft.clone()
-            };
-            (
-                SessionMode::Edit,
-                Some(pending.original_text.clone()),
-                Some(preview),
-            )
-        } else {
-            let input_cfg = cfg.input.clone();
-            let sel = tokio::task::spawn_blocking(move || get_selected_text(&input_cfg))
+                let input_cfg = cfg.input.clone();
+                let want_context = cfg.llm.use_surrounding_context;
+                let (sel, ctx) = tokio::task::spawn_blocking(move || {
+                    let sel = get_selected_text(&input_cfg);
+                    let ctx = if want_context {
+                        get_surrounding_context(400, 200)
+                    } else {
+                        None
+                    };
+                    (sel, ctx)
+                })
                 .await
-                .ok()
-                .flatten();
-            let m = if sel.is_some() {
-                SessionMode::Edit
-            } else {
-                SessionMode::Dictate
+                .unwrap_or((None, None));
+                let m = if sel.is_some() {
+                    SessionMode::Edit
+                } else {
+                    SessionMode::Dictate
+                };
+                (m, sel.clone(), sel, ctx)
             };
-            (m, sel.clone(), sel)
-        };
 
         // Capture keyboard input (including Escape to cancel) while voice input is active so
         // stray keys or Escape never reach the foreground app or disturb focus.
@@ -565,6 +858,8 @@ impl AppOrchestrator {
             seq,
             ?mode,
             has_selection = selected_text.is_some(),
+            context_before_chars = surrounding_context.as_ref().map(|c| c.before.chars().count()).unwrap_or(0),
+            context_after_chars = surrounding_context.as_ref().map(|c| c.after.chars().count()).unwrap_or(0),
             is_followup = existing_edit.is_some(),
             carried_dictation = carried_dictation.is_some(),
             "Push-to-talk started"
@@ -607,6 +902,7 @@ impl AppOrchestrator {
                 seq,
                 mode,
                 selected_text,
+                surrounding_context,
                 existing_edit,
                 carried_dictation,
                 cfg,
@@ -681,6 +977,7 @@ impl AppOrchestrator {
         seq: u64,
         mode: SessionMode,
         selected_text: Option<String>,
+        surrounding_context: Option<SurroundingContext>,
         existing_edit: Option<PendingEditSession>,
         carried_dictation: Option<String>,
         cfg: AppConfig,
@@ -763,11 +1060,13 @@ impl AppOrchestrator {
                 _ = &mut stop_rx => {
                     released.store(true, Ordering::Release);
                     latest_provisional_audio.lock().take();
+                    asr.cancel_provisional();
                     while let Ok(samples) = audio_rx.try_recv() {
                         received_samples += samples.len();
                         for ev in segmenter.push_samples(&samples) {
                             if let SegmentEvent::Committed(seg) = ev {
                                 segment_epoch.fetch_add(1, Ordering::SeqCst);
+                                last_provisional_samples.store(0, Ordering::SeqCst);
                                 let optimistic = {
                                     let mut hud = self.hud.write();
                                     std::mem::take(&mut hud.provisional_text)
@@ -788,6 +1087,7 @@ impl AppOrchestrator {
                     let Some(samples) = maybe_samples else {
                         released.store(true, Ordering::Release);
                         latest_provisional_audio.lock().take();
+                        asr.cancel_provisional();
                         break;
                     };
                     received_samples += samples.len();
@@ -856,10 +1156,11 @@ impl AppOrchestrator {
                             SegmentEvent::Committed(seg_samples) => {
                                 // Optimistically promote current live text into `committed_text`
                                 // BEFORE clearing `provisional_text`, so the checkpoint never
-                                // flashes blank. If the last live preview already covered all
-                                // voiced audio in `seg_samples`, commit in 0ms without locking ASR.
+                                // flashes blank. Cancel any stale in-flight provisional decode
+                                // immediately so the checkpoint commit never waits behind it.
                                 segment_epoch.fetch_add(1, Ordering::SeqCst);
                                 latest_provisional_audio.lock().take();
+                                asr.cancel_provisional();
                                 let covered_samples = last_provisional_samples.swap(0, Ordering::SeqCst);
                                 let optimistic = self.hud.read().provisional_text.clone();
                                 let already_covered = !optimistic.is_empty()
@@ -907,8 +1208,9 @@ impl AppOrchestrator {
             }
         }
 
-        // Snapshot already-recognized live text immediately upon shortcut release.
+        // Snapshot already-recognized live text and covered sample count immediately upon release.
         let live_provisional = self.hud.read().provisional_text.clone();
+        let covered_tail_samples = last_provisional_samples.load(Ordering::SeqCst);
         let will_polish_dictation = mode == SessionMode::Dictate
             && cfg.llm.polish_dictation
             && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
@@ -927,36 +1229,59 @@ impl AppOrchestrator {
         let mut asr_error = commit_worker.await.ok().flatten();
 
         let mut all_segments = committed_segments.lock().await.clone();
-        if !live_provisional.trim().is_empty() {
-            all_segments.push(live_provisional);
-        }
-        let mut final_transcript = join_transcript_segments(&all_segments);
 
-        // Only if nothing was recognized yet (e.g. a very short utterance released before the
-        // first live update completed), run a single silent transcription of the buffered tail.
+        // Check if any buffered tail after the last checkpoint still has speech not yet covered
+        // by `live_provisional` (e.g. short utterance, words spoken right before release, or speech
+        // right after a 25s/35s checkpoint). If `live_provisional` already covered all voiced tail
+        // audio, reuse it in 0ms without running ASR again.
         let mut fallback_samples: usize = 0;
-        if final_transcript.is_empty() {
-            if let Some(SegmentEvent::Final(tail)) = segmenter.flush() {
-                fallback_samples = tail.len();
-                let opts = TranscribeOptions {
-                    language: cfg.asr.language.clone(),
-                    output_mode: cfg.asr.output_mode.clone(),
-                    is_provisional: false,
-                };
-                match asr.transcribe_samples(&tail, &opts).await {
-                    Ok(res) if !res.text.trim().is_empty() => {
-                        final_transcript = res.text;
+        let flushed_tail = segmenter.flush();
+        let tail_already_covered = match &flushed_tail {
+            Some(SegmentEvent::Final(tail)) => {
+                !live_provisional.trim().is_empty()
+                    && covered_tail_samples > 0
+                    && covered_tail_samples <= tail.len()
+                    && !slice_has_speech(
+                        &tail[covered_tail_samples..],
+                        cfg.vad.speech_rms_threshold,
+                    )
+            }
+            _ => true,
+        };
+
+        if tail_already_covered {
+            if !live_provisional.trim().is_empty() {
+                all_segments.push(live_provisional);
+            }
+        } else if let Some(SegmentEvent::Final(tail)) = flushed_tail {
+            fallback_samples = tail.len();
+            let opts = TranscribeOptions {
+                language: cfg.asr.language.clone(),
+                output_mode: cfg.asr.output_mode.clone(),
+                is_provisional: false,
+            };
+            match asr.transcribe_samples(&tail, &opts).await {
+                Ok(res) if !res.text.trim().is_empty() => {
+                    all_segments.push(res.text);
+                }
+                Ok(_) => {
+                    if !live_provisional.trim().is_empty() {
+                        all_segments.push(live_provisional);
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        warn!("Fallback short-utterance transcription error: {err}");
-                        if asr_error.is_none() {
-                            asr_error = Some(err.to_string());
-                        }
+                }
+                Err(err) => {
+                    warn!("Tail utterance transcription error: {err}");
+                    if asr_error.is_none() {
+                        asr_error = Some(err.to_string());
+                    }
+                    if !live_provisional.trim().is_empty() {
+                        all_segments.push(live_provisional);
                     }
                 }
             }
         }
+
+        let final_transcript = join_transcript_segments(&all_segments);
 
         info!(
             seq,
@@ -1019,9 +1344,10 @@ impl AppOrchestrator {
                 let text_to_insert = if will_polish_dictation {
                     let cancel = Arc::new(AtomicBool::new(false));
                     *self.active_llm_cancel.lock() = Some(Arc::clone(&cancel));
-                    // Keep the unpolished transcript available in case the user holds the
-                    // shortcut again mid-polish to continue speaking.
-                    *self.in_flight_polish_source.lock() = Some(final_transcript.clone());
+                    // Keep the unpolished transcript + context available in case the user holds
+                    // the shortcut again mid-polish to continue speaking.
+                    *self.in_flight_polish_source.lock() =
+                        Some((final_transcript.clone(), surrounding_context.clone()));
                     self.key_intercept
                         .store(INTERCEPT_VOICE_INPUT, Ordering::Release);
                     {
@@ -1036,6 +1362,14 @@ impl AppOrchestrator {
                     self.show_overlay();
                     self.emit_hud();
 
+                    let (ctx_before, ctx_after) = match &surrounding_context {
+                        Some(ctx) => (
+                            (!ctx.before.trim().is_empty()).then(|| ctx.before.clone()),
+                            (!ctx.after.trim().is_empty()).then(|| ctx.after.clone()),
+                        ),
+                        None => (None, None),
+                    };
+
                     let req = EditRequest {
                         selected_text: final_transcript.clone(),
                         instruction: "元の入力内容や語順・話し言葉の雰囲気をそのまま維持しつつ、明らかな音声認識ミス・誤変換の修正と、意味を変えない自然な句読点・記号の調整だけを行ってください。接続詞を補ったり、別の意図のまとまりを読点（、）で無理に一文へ繋いだりせず、不完全な文でも意味の切れ目では句点（。）で区切って構いません。".to_string(),
@@ -1043,6 +1377,8 @@ impl AppOrchestrator {
                         temperature: 0.1,
                         reasoning: cfg.llm.polish_reasoning,
                         reasoning_budget_tokens: cfg.llm.reasoning_budget_tokens,
+                        context_before: ctx_before,
+                        context_after: ctx_after,
                         history: Vec::new(),
                         cancel: Arc::clone(&cancel),
                     };
@@ -1113,18 +1449,29 @@ impl AppOrchestrator {
                     return;
                 }
 
-                let (original, prev_draft, mut history) = match existing_edit {
-                    Some(prev) => (prev.original_text, prev.current_draft, prev.turns),
-                    None => (selected_text.unwrap_or_default(), String::new(), Vec::new()),
+                let (original, prev_draft, mut history, edit_context) = match existing_edit {
+                    Some(prev) => (
+                        prev.original_text,
+                        prev.current_draft,
+                        prev.turns,
+                        prev.surrounding_context.or(surrounding_context),
+                    ),
+                    None => (
+                        selected_text.unwrap_or_default(),
+                        String::new(),
+                        Vec::new(),
+                        surrounding_context,
+                    ),
                 };
 
                 // Keep `pending_edit` live BEFORE streaming starts so shortcut interruption during
-                // `Editing` preserves `original_text`, `history`, and `in_flight_instruction`.
+                // `Editing` preserves `original_text`, `history`, `surrounding_context`, and `in_flight_instruction`.
                 *self.pending_edit.lock() = Some(PendingEditSession {
                     original_text: original.clone(),
                     current_draft: prev_draft,
                     turns: history.clone(),
                     in_flight_instruction: Some(final_transcript.clone()),
+                    surrounding_context: edit_context.clone(),
                     input_cfg: cfg.input.clone(),
                 });
 
@@ -1143,6 +1490,14 @@ impl AppOrchestrator {
                 }
                 self.emit_hud();
 
+                let (ctx_before, ctx_after) = match &edit_context {
+                    Some(ctx) => (
+                        (!ctx.before.trim().is_empty()).then(|| ctx.before.clone()),
+                        (!ctx.after.trim().is_empty()).then(|| ctx.after.clone()),
+                    ),
+                    None => (None, None),
+                };
+
                 let req = EditRequest {
                     selected_text: original.clone(),
                     instruction: final_transcript.clone(),
@@ -1150,6 +1505,8 @@ impl AppOrchestrator {
                     temperature: cfg.llm.temperature,
                     reasoning: cfg.llm.edit_reasoning,
                     reasoning_budget_tokens: cfg.llm.reasoning_budget_tokens,
+                    context_before: ctx_before,
+                    context_after: ctx_after,
                     history: history.clone(),
                     cancel: Arc::clone(&cancel),
                 };
@@ -1201,6 +1558,7 @@ impl AppOrchestrator {
                             current_draft: edit_res.replacement_text.clone(),
                             turns: history,
                             in_flight_instruction: None,
+                            surrounding_context: edit_context,
                             input_cfg: cfg.input.clone(),
                         });
                         self.key_intercept.store(INTERCEPT_REVIEW, Ordering::Release);
@@ -1278,7 +1636,7 @@ impl AppOrchestrator {
     }
 
     fn emit_setup(&self) {
-        let snapshot = self.setup.read().clone();
+        let snapshot = self.current_setup_state();
         let _ = self.app.emit(SETUP_EVENT_NAME, snapshot);
     }
 }
@@ -1298,8 +1656,11 @@ fn slice_has_speech(samples: &[f32], rms_threshold: f32) -> bool {
 }
 
 fn short_asr_label(model: &str) -> String {
-    if model.to_lowercase().contains("cohere-transcribe-2.0-nano") {
+    let lower = model.to_lowercase();
+    if lower.contains("cohere-transcribe-2.0-nano") {
         "Transcribe 2 Nano".to_string()
+    } else if lower.contains("cohere-transcribe-2.0") {
+        "Transcribe 2 (2B)".to_string()
     } else {
         model.rsplit('/').next().unwrap_or(model).to_string()
     }

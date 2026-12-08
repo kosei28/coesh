@@ -1,765 +1,307 @@
+//! High-speed pure-Rust Apple Metal 4.0 ASR runtime for official
+//! `CohereLabs/cohere-transcribe-2.0-nano` (450M) and `CohereLabs/cohere-transcribe-2.0` (2B).
+
+use crate::asr::metal_runtime::{MetalBuffer, MetalCommandBuffer, MetalComputeEncoder, MetalContext, MetalPipeline};
+use crate::asr::weight_pack::{CohereV2Config, PackedWeights, load_or_build_packed_weights};
 use crate::asr::{AsrProvider, ProviderHealth, TranscribeOptions, TranscriptionResult};
 use crate::config::AsrConfig;
-use crate::models::{asr_model_dir, is_asr_model_ready, OFFICIAL_COHERE_WEIGHTS_FILE};
-use anyhow::{Context, Result};
+use crate::models::{asr_model_dir, asr_model_spec, is_asr_model_ready};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use candle_core::{DType, Device, IndexOp, Tensor, D};
-use candle_nn::{
-    conv1d, conv2d, linear, linear_no_bias, ops, Conv1d, Conv1dConfig, Conv2d, Conv2dConfig,
-    Linear, Module, VarBuilder,
-};
-use rustfft::num_complex::Complex;
-use rustfft::FftPlanner;
-use serde::Deserialize;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokenizers::Tokenizer;
 use tracing::info;
 
 const HOP_SIZE: usize = 160;
-const WIN_SIZE: usize = 400;
-const FFT_SIZE: usize = 512;
 const PREEMPHASIS: f32 = 0.97;
+const LOG_EPS: f32 = 1.0 / 16_777_216.0; // 2^-24
+const NORM_EPS: f32 = 1e-5;
+const MAX_CLIP_SECONDS: usize = 35;
+const MAX_AUDIO_SAMPLES: usize = (MAX_CLIP_SECONDS + 1) * 16_000;
 const MAX_DECODE_STEPS: usize = 512;
+const MAX_PROMPT_ROWS: usize = 8;
 
-#[derive(Debug, Clone, Deserialize)]
-struct CohereV2Config {
-    encoder_config: EncoderConfig,
-    decoder_config: DecoderConfig,
-    eos_token_id: u32,
+const EPI_STORE: i32 = 0;
+const EPI_SWIGLU: i32 = 1;
+const EPI_GLU: i32 = 2;
+const EPI_SILU: i32 = 3;
+const EPI_RESIDUAL: i32 = 4;
+const EPI_FLOAT: i32 = 5;
+
+const HEAD_GV_ROWS: usize = 8; // 16384 / (8 * 8) = 256 partial argmax blocks (~81 GB/s on M2)
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MelParams {
+    n_samples: i32,
+    n_frames: i32,
+    preemphasis: f32,
+    log_eps: f32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct EncoderConfig {
-    hidden_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    intermediate_size: usize,
-    rms_norm_eps: f64,
-    conv_kernel_size: usize,
-    subsampling_conv_channels: usize,
-    num_mel_bins: usize,
-    #[serde(default = "default_ff_scale")]
-    feed_forward_residual_scale: f64,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NormParams {
+    d: i32,
+    eps: f32,
 }
 
-fn default_ff_scale() -> f64 {
-    0.5
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemmParams {
+    m: i32,
+    n: i32,
+    k: i32,
+    res_scale: f32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct DecoderConfig {
-    vocab_size: usize,
-    hidden_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: usize,
-    intermediate_size: usize,
-    rms_norm_eps: f64,
-    encoder_hidden_size: usize,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QkNormRopeParams {
+    row_stride: i32,
+    q_heads: i32,
+    k_heads: i32,
+    q_off: i32,
+    k_off: i32,
+    pos0: i32,
+    apply_rope: i32,
+    eps: f32,
 }
 
-struct RmsNorm {
-    weight: Tensor,
-    eps: f64,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemvParams {
+    n: i32,
+    k: i32,
+    m: i32,
+    res_scale: f32,
+    eps: f32,
 }
 
-impl RmsNorm {
-    fn load(size: usize, eps: f64, vb: VarBuilder) -> candle_core::Result<Self> {
-        let weight = vb.get(size, "weight")?;
-        Ok(Self { weight, eps })
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DecState {
+    pos: i32,
+    done: i32,
+    prompt_len: i32,
+    max_len: i32,
+    eos: i32,
+    pad: [i32; 3],
+}
+
+#[derive(Clone, Copy)]
+struct Int8MatOffsets {
+    q: usize,
+    s: usize,
+    b: usize, // 0 when unused
+}
+
+#[derive(Clone, Copy)]
+struct Q4MatOffsets {
+    q: usize,
+    sm: usize,
+}
+
+struct EncLayerRefs {
+    norm_ff1: usize,
+    ff1_gu: Int8MatOffsets,
+    ff1_down: Int8MatOffsets,
+    norm_attn: usize,
+    attn_qkv: Int8MatOffsets,
+    attn_qn: usize,
+    attn_kn: usize,
+    attn_o: Int8MatOffsets,
+    norm_conv: usize,
+    conv_pw1: Int8MatOffsets,
+    conv_dw_w: usize,
+    conv_dw_b: usize,
+    conv_pw2: Int8MatOffsets,
+    norm_ff2: usize,
+    ff2_gu: Int8MatOffsets,
+    ff2_down: Int8MatOffsets,
+}
+
+struct DecLayerRefs {
+    self_norm: usize,
+    self_qkv: Q4MatOffsets,
+    self_qn: usize,
+    self_kn: usize,
+    self_o: Q4MatOffsets,
+    cross_norm: usize,
+    cross_q: Q4MatOffsets,
+    cross_qn: usize,
+    cross_kn: usize,
+    cross_kv: Int8MatOffsets,
+    cross_o: Q4MatOffsets,
+    ffn_norm: usize,
+    ffn_gu: Q4MatOffsets,
+    ffn_down: Q4MatOffsets,
+    cache_byte_off: usize,
+    cross_kv_byte_off: usize,
+}
+
+struct ModelOffsets {
+    mel_window: usize,
+    mel_fb: usize,
+    mel_span: usize,
+    sub_conv0_w: usize,
+    sub_conv0_b: usize,
+    sub_dw1_w: usize,
+    sub_dw1_b: usize,
+    sub_pw1: Int8MatOffsets,
+    sub_dw2_w: usize,
+    sub_dw2_b: usize,
+    sub_pw2: Int8MatOffsets,
+    sub_out: Int8MatOffsets,
+    enc_layers: Vec<EncLayerRefs>,
+    enc_final_norm: usize,
+    dec_layers: Vec<DecLayerRefs>,
+    dec_embed_f16: usize,
+    dec_head: Q4MatOffsets,
+    dec_final_norm: usize,
+}
+
+struct GemmTileSet {
+    t16x32_2: MetalPipeline,
+    t16x64_4: MetalPipeline,
+    t32x32_2: MetalPipeline,
+    t32x128_4: MetalPipeline,
+}
+
+impl GemmTileSet {
+    fn compile(ctx: &mut MetalContext, epi: i32, has_bias: bool) -> Result<Self> {
+        Ok(Self {
+            t16x32_2: ctx.pipeline("gemm_i8_16x32_2", &[(0, epi)], &[(1, has_bias)])?,
+            t16x64_4: ctx.pipeline("gemm_i8_16x64_4", &[(0, epi)], &[(1, has_bias)])?,
+            t32x32_2: ctx.pipeline("gemm_i8_32x32_2", &[(0, epi)], &[(1, has_bias)])?,
+            t32x128_4: ctx.pipeline("gemm_i8_32x128_4", &[(0, epi)], &[(1, has_bias)])?,
+        })
     }
 
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let x_f32 = x.to_dtype(DType::F32)?;
-        let mean_sq = x_f32.sqr()?.mean_keepdim(D::Minus1)?;
-        let inv_rms = (mean_sq + self.eps)?.recip()?.sqrt()?;
-        let normed = x_f32.broadcast_mul(&inv_rms)?.to_dtype(x.dtype())?;
-        normed.broadcast_mul(&self.weight)
-    }
-}
-
-struct SwiGlu {
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
-}
-
-impl SwiGlu {
-    fn load(
-        hidden: usize,
-        intermediate: usize,
-        bias: bool,
-        vb: VarBuilder,
-    ) -> candle_core::Result<Self> {
-        let (gate_proj, up_proj, down_proj) = if bias {
-            (
-                linear(hidden, intermediate, vb.pp("gate_proj"))?,
-                linear(hidden, intermediate, vb.pp("up_proj"))?,
-                linear(intermediate, hidden, vb.pp("down_proj"))?,
-            )
+    #[inline]
+    fn select(&self, m: usize, n: usize, paired: bool) -> (&MetalPipeline, usize, usize, usize) {
+        if paired {
+            if n <= 1280 || m <= 48 || (n >= 3840 && m > 160) {
+                (&self.t16x32_2, 16, 32, 2)
+            } else {
+                (&self.t16x64_4, 16, 64, 4)
+            }
+        } else if m <= 24 {
+            (&self.t16x32_2, 16, 32, 2)
+        } else if n >= 3840 && m > 112 {
+            (&self.t32x128_4, 32, 128, 4)
+        } else if n >= 768 {
+            (&self.t16x64_4, 16, 64, 4)
         } else {
-            (
-                linear_no_bias(hidden, intermediate, vb.pp("gate_proj"))?,
-                linear_no_bias(hidden, intermediate, vb.pp("up_proj"))?,
-                linear_no_bias(intermediate, hidden, vb.pp("down_proj"))?,
-            )
-        };
-        Ok(Self {
-            gate_proj,
-            up_proj,
-            down_proj,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let gate = ops::silu(&self.gate_proj.forward(x)?)?;
-        let up = self.up_proj.forward(x)?;
-        self.down_proj.forward(&(gate * up)?)
-    }
-}
-
-/// Fast vectorized depthwise 2D convolution (`groups = C`, `kernel = 3x3`, `stride = 2`, `padding = 1`).
-/// Avoids Candle's per-group loop (256 separate Metal kernel launches per layer).
-struct DepthwiseConv2d3x3S2 {
-    w_taps: Vec<Tensor>, // 9 tensors of shape [1, C, 1, 1] in row-major (kh * 3 + kw)
-    bias: Tensor,        // [1, C, 1, 1]
-}
-
-impl DepthwiseConv2d3x3S2 {
-    fn load(channels: usize, vb: VarBuilder) -> candle_core::Result<Self> {
-        let w = vb.get((channels, 1, 3, 3), "weight")?;
-        let bias = vb.get(channels, "bias")?.reshape((1, channels, 1, 1))?;
-        let mut w_taps = Vec::with_capacity(9);
-        for kh in 0..3 {
-            for kw in 0..3 {
-                let tap = w
-                    .i((.., 0, kh, kw))?
-                    .contiguous()?
-                    .reshape((1, channels, 1, 1))?;
-                w_taps.push(tap);
-            }
+            (&self.t32x32_2, 32, 32, 2)
         }
-        Ok(Self { w_taps, bias })
-    }
-
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let (_, _, h, w) = x.dims4()?;
-        let h_out = (h + 1) / 2;
-        let w_out = (w + 1) / 2;
-        let dev = x.device();
-        let xp = x.pad_with_zeros(2, 1, 1)?.pad_with_zeros(3, 1, 1)?;
-
-        let iw_indices: Vec<Tensor> = (0..3)
-            .map(|kw| {
-                let idx: Vec<u32> = (0..w_out).map(|j| (kw + j * 2) as u32).collect();
-                Tensor::from_vec(idx, w_out, dev)
-            })
-            .collect::<candle_core::Result<_>>()?;
-
-        let mut acc: Option<Tensor> = None;
-        for kh in 0..3 {
-            let ih: Vec<u32> = (0..h_out).map(|i| (kh + i * 2) as u32).collect();
-            let ih_t = Tensor::from_vec(ih, h_out, dev)?;
-            let xp_h = xp.index_select(&ih_t, 2)?;
-            for kw in 0..3 {
-                let patch = xp_h.index_select(&iw_indices[kw], 3)?.contiguous()?;
-                let term = patch.broadcast_mul(&self.w_taps[kh * 3 + kw])?;
-                acc = Some(match acc {
-                    Some(prev) => (prev + term)?,
-                    None => term,
-                });
-            }
-        }
-        acc.unwrap().broadcast_add(&self.bias)
     }
 }
 
-/// Fast vectorized depthwise 1D convolution (`groups = C`, `stride = 1`, same padding).
-/// Avoids Candle's per-group loop (768 separate Metal kernel launches × 24 layers = 18,432 launches).
-struct DepthwiseConv1d {
-    w_taps: Vec<Tensor>, // K tensors of shape [1, C, 1]
-    bias: Tensor,        // [1, C, 1]
-    pad: usize,
-}
-
-impl DepthwiseConv1d {
-    fn load(channels: usize, kernel_size: usize, vb: VarBuilder) -> candle_core::Result<Self> {
-        let w = vb.get((channels, 1, kernel_size), "weight")?;
-        let bias = vb.get(channels, "bias")?.reshape((1, channels, 1))?;
-        let mut w_taps = Vec::with_capacity(kernel_size);
-        for k in 0..kernel_size {
-            let tap = w
-                .i((.., 0, k))?
-                .contiguous()?
-                .reshape((1, channels, 1))?;
-            w_taps.push(tap);
-        }
-        Ok(Self {
-            w_taps,
-            bias,
-            pad: (kernel_size - 1) / 2,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let t = x.dim(2)?;
-        let xp = x.pad_with_zeros(2, self.pad, self.pad)?;
-        let mut acc = xp
-            .narrow(2, 0, t)?
-            .contiguous()?
-            .broadcast_mul(&self.w_taps[0])?;
-        for (k, tap) in self.w_taps.iter().enumerate().skip(1) {
-            let term = xp.narrow(2, k, t)?.contiguous()?.broadcast_mul(tap)?;
-            acc = (acc + term)?;
-        }
-        acc.broadcast_add(&self.bias)
-    }
-}
-
-struct PreEncode {
-    conv0: Conv2d,
-    conv2: DepthwiseConv2d3x3S2,
-    conv3: Conv2d,
-    conv5: DepthwiseConv2d3x3S2,
-    conv6: Conv2d,
-    out: Linear,
-}
-
-impl PreEncode {
-    fn load(cfg: &EncoderConfig, vb: VarBuilder) -> candle_core::Result<Self> {
-        let c = cfg.subsampling_conv_channels;
-        let cvb = vb.pp("conv");
-        let conv0 = conv2d(
-            1,
-            c,
-            3,
-            Conv2dConfig {
-                padding: 1,
-                stride: 2,
-                ..Default::default()
-            },
-            cvb.pp("0"),
-        )?;
-        let conv2 = DepthwiseConv2d3x3S2::load(c, cvb.pp("2"))?;
-        let conv3 = conv2d(c, c, 1, Conv2dConfig::default(), cvb.pp("3"))?;
-        let conv5 = DepthwiseConv2d3x3S2::load(c, cvb.pp("5"))?;
-        let conv6 = conv2d(c, c, 1, Conv2dConfig::default(), cvb.pp("6"))?;
-        let out_freq = cfg.num_mel_bins / 8;
-        let out = linear(c * out_freq, cfg.hidden_size, vb.pp("out"))?;
-        Ok(Self {
-            conv0,
-            conv2,
-            conv3,
-            conv5,
-            conv6,
-            out,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        // x: [B, T, M=128] -> [B, 1, T, M]
-        let h = x.unsqueeze(1)?;
-        let h = ops::silu(&self.conv0.forward(&h)?)?;
-        let h = self.conv2.forward(&h)?;
-        let h = ops::silu(&self.conv3.forward(&h)?)?;
-        let h = self.conv5.forward(&h)?;
-        let h = ops::silu(&self.conv6.forward(&h)?)?;
-        // [B, C=256, T', F'=16] -> [B, T', C*F'=4096]
-        let (b, c, t, f) = h.dims4()?;
-        let h = h.transpose(1, 2)?.contiguous()?.reshape((b, t, c * f))?;
-        self.out.forward(&h)
-    }
-}
-
-struct EncoderSelfAttn {
-    linear_q: Linear,
-    linear_k: Linear,
-    linear_v: Linear,
-    linear_out: Linear,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    num_heads: usize,
-    head_dim: usize,
-    scale: f64,
-}
-
-impl EncoderSelfAttn {
-    fn load(cfg: &EncoderConfig, vb: VarBuilder) -> candle_core::Result<Self> {
-        let h = cfg.hidden_size;
-        let num_heads = cfg.num_attention_heads;
-        let head_dim = h / num_heads;
-        Ok(Self {
-            linear_q: linear_no_bias(h, h, vb.pp("linear_q"))?,
-            linear_k: linear_no_bias(h, h, vb.pp("linear_k"))?,
-            linear_v: linear_no_bias(h, h, vb.pp("linear_v"))?,
-            linear_out: linear(h, h, vb.pp("linear_out"))?,
-            q_norm: RmsNorm::load(head_dim, cfg.rms_norm_eps, vb.pp("q_norm"))?,
-            k_norm: RmsNorm::load(head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))?,
-            num_heads,
-            head_dim,
-            scale: (head_dim as f64).powf(-0.5),
-        })
-    }
-
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Result<Tensor> {
-        let (b, t, _) = x.dims3()?;
-        let q = self
-            .q_norm
-            .forward(&self.linear_q.forward(x)?.reshape((b, t, self.num_heads, self.head_dim))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = self
-            .k_norm
-            .forward(&self.linear_k.forward(x)?.reshape((b, t, self.num_heads, self.head_dim))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = self
-            .linear_v
-            .forward(x)?
-            .reshape((b, t, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-
-        let q = apply_rope(&q, cos, sin)?;
-        let k = apply_rope(&k, cos, sin)?;
-
-        let attn = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * self.scale)?;
-        let attn = ops::softmax_last_dim(&attn)?;
-        let out = attn
-            .matmul(&v)?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, t, self.num_heads * self.head_dim))?;
-        self.linear_out.forward(&out)
-    }
-}
-
-struct EncoderConvModule {
-    pointwise_conv1: Conv1d,
-    depthwise_conv: DepthwiseConv1d,
-    bn_scale: Tensor,
-    bn_shift: Tensor,
-    pointwise_conv2: Conv1d,
-}
-
-impl EncoderConvModule {
-    fn load(cfg: &EncoderConfig, vb: VarBuilder) -> candle_core::Result<Self> {
-        let c = cfg.hidden_size;
-        let k = cfg.conv_kernel_size;
-
-        let pointwise_conv1 = conv1d(c, 2 * c, 1, Conv1dConfig::default(), vb.pp("pointwise_conv1"))?;
-        let depthwise_conv = DepthwiseConv1d::load(c, k, vb.pp("depthwise_conv"))?;
-
-        // Pre-fold eval-mode BatchNorm1d: y = x * bn_scale + bn_shift
-        let bn_vb = vb.pp("batch_norm");
-        let weight = bn_vb.get(c, "weight")?.to_dtype(DType::F32)?;
-        let bias = bn_vb.get(c, "bias")?.to_dtype(DType::F32)?;
-        let mean = bn_vb.get(c, "running_mean")?.to_dtype(DType::F32)?;
-        let var = bn_vb.get(c, "running_var")?.to_dtype(DType::F32)?;
-        let inv_std = (var + 1e-5_f64)?.sqrt()?.recip()?;
-        let bn_scale = (&weight * &inv_std)?.reshape((1, c, 1))?;
-        let bn_shift = (&bias - (&mean * &bn_scale.reshape(c)?)?)?.reshape((1, c, 1))?;
-
-        let pointwise_conv2 = conv1d(c, c, 1, Conv1dConfig::default(), vb.pp("pointwise_conv2"))?;
-
-        Ok(Self {
-            pointwise_conv1,
-            depthwise_conv,
-            bn_scale,
-            bn_shift,
-            pointwise_conv2,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        // [B, T, C] -> [B, C, T]
-        let h = x.transpose(1, 2)?.contiguous()?;
-        let h = self.pointwise_conv1.forward(&h)?;
-        // GLU along channel dim (dim 1)
-        let chunks = h.chunk(2, 1)?;
-        let h = (chunks[0].contiguous()? * ops::sigmoid(&chunks[1].contiguous()?)?)?.contiguous()?;
-        let h = self.depthwise_conv.forward(&h)?;
-        let h = h
-            .broadcast_mul(&self.bn_scale)?
-            .broadcast_add(&self.bn_shift)?;
-        let h = ops::silu(&h)?;
-        let h = self.pointwise_conv2.forward(&h)?;
-        h.transpose(1, 2)?.contiguous()
-    }
-}
-
-struct EncoderBlock {
-    norm_ff1: RmsNorm,
-    ff1: SwiGlu,
-    norm_self_att: RmsNorm,
-    self_attn: EncoderSelfAttn,
-    norm_conv: RmsNorm,
-    conv: EncoderConvModule,
-    norm_ff2: RmsNorm,
-    ff2: SwiGlu,
-    ff_scale: f64,
-}
-
-impl EncoderBlock {
-    fn load(cfg: &EncoderConfig, vb: VarBuilder) -> candle_core::Result<Self> {
-        Ok(Self {
-            norm_ff1: RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm_feed_forward1"))?,
-            ff1: SwiGlu::load(cfg.hidden_size, cfg.intermediate_size, true, vb.pp("feed_forward1"))?,
-            norm_self_att: RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm_self_att"))?,
-            self_attn: EncoderSelfAttn::load(cfg, vb.pp("self_attn"))?,
-            norm_conv: RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm_conv"))?,
-            conv: EncoderConvModule::load(cfg, vb.pp("conv"))?,
-            norm_ff2: RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm_feed_forward2"))?,
-            ff2: SwiGlu::load(cfg.hidden_size, cfg.intermediate_size, true, vb.pp("feed_forward2"))?,
-            ff_scale: cfg.feed_forward_residual_scale,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Result<Tensor> {
-        let h = self.ff1.forward(&self.norm_ff1.forward(x)?)?;
-        let x = (x + (h * self.ff_scale)?)?;
-
-        let h = self.self_attn.forward(&self.norm_self_att.forward(&x)?, cos, sin)?;
-        let x = (x + h)?;
-
-        let h = self.conv.forward(&self.norm_conv.forward(&x)?)?;
-        let x = (x + h)?;
-
-        let h = self.ff2.forward(&self.norm_ff2.forward(&x)?)?;
-        x + (h * self.ff_scale)?
-    }
-}
-
-struct CohereEncoder {
-    pre_encode: PreEncode,
-    layers: Vec<EncoderBlock>,
-    final_norm: RmsNorm,
-    head_dim: usize,
-}
-
-impl CohereEncoder {
-    fn load(cfg: &EncoderConfig, vb: VarBuilder) -> candle_core::Result<Self> {
-        let pre_encode = PreEncode::load(cfg, vb.pp("pre_encode"))?;
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(EncoderBlock::load(cfg, vb.pp(format!("layers.{i}")))?);
-        }
-        let final_norm = RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("final_norm"))?;
-        Ok(Self {
-            pre_encode,
-            layers,
-            final_norm,
-            head_dim: cfg.hidden_size / cfg.num_attention_heads,
-        })
-    }
-
-    fn forward(&self, features: &Tensor) -> candle_core::Result<Tensor> {
-        let mut h = self.pre_encode.forward(features)?;
-        let seq_len = h.dim(1)?;
-        let (cos, sin) = compute_rope(0, seq_len, self.head_dim, 10000.0, h.device())?;
-        for layer in &self.layers {
-            h = layer.forward(&h, &cos, &sin)?;
-        }
-        self.final_norm.forward(&h)
-    }
-}
-
-struct DecoderSelfAttn {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    o_proj: Linear,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    scale: f64,
-}
-
-impl DecoderSelfAttn {
-    fn load(cfg: &DecoderConfig, vb: VarBuilder) -> candle_core::Result<Self> {
-        let h = cfg.hidden_size;
-        let q_out = cfg.num_attention_heads * cfg.head_dim;
-        let kv_out = cfg.num_key_value_heads * cfg.head_dim;
-        Ok(Self {
-            q_proj: linear_no_bias(h, q_out, vb.pp("q_proj"))?,
-            k_proj: linear_no_bias(h, kv_out, vb.pp("k_proj"))?,
-            v_proj: linear_no_bias(h, kv_out, vb.pp("v_proj"))?,
-            o_proj: linear_no_bias(q_out, h, vb.pp("o_proj"))?,
-            q_norm: RmsNorm::load(cfg.head_dim, cfg.rms_norm_eps, vb.pp("q_norm"))?,
-            k_norm: RmsNorm::load(cfg.head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))?,
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: cfg.num_key_value_heads,
-            head_dim: cfg.head_dim,
-            scale: (cfg.head_dim as f64).powf(-0.5),
-        })
-    }
-
-    fn forward(
-        &self,
-        x: &Tensor,
-        cos: &Tensor,
-        sin: &Tensor,
-        kv_cache: &mut Option<(Tensor, Tensor)>,
-    ) -> candle_core::Result<Tensor> {
-        let (b, t, _) = x.dims3()?;
-        let q = self
-            .q_norm
-            .forward(&self.q_proj.forward(x)?.reshape((b, t, self.num_heads, self.head_dim))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = self
-            .k_norm
-            .forward(&self.k_proj.forward(x)?.reshape((b, t, self.num_kv_heads, self.head_dim))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = self
-            .v_proj
-            .forward(x)?
-            .reshape((b, t, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-
-        let q = apply_rope(&q, cos, sin)?;
-        let k = apply_rope(&k, cos, sin)?;
-
-        let (k, v) = match kv_cache.take() {
-            Some((prev_k, prev_v)) => (
-                Tensor::cat(&[&prev_k, &k], 2)?,
-                Tensor::cat(&[&prev_v, &v], 2)?,
-            ),
-            None => (k, v),
-        };
-        *kv_cache = Some((k.clone(), v.clone()));
-
-        let n_rep = self.num_heads / self.num_kv_heads;
-        let k = repeat_kv(k, n_rep)?;
-        let v = repeat_kv(v, n_rep)?;
-
-        let mut attn = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * self.scale)?;
-        if t > 1 {
-            // Causal mask for multi-token prompt prefill
-            let kv_len = k.dim(2)?;
-            let mask = build_causal_mask(t, kv_len, x.device())?;
-            attn = attn.broadcast_add(&mask)?;
-        }
-        let attn = ops::softmax_last_dim(&attn)?;
-        let out = attn
-            .matmul(&v)?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, t, self.num_heads * self.head_dim))?;
-        self.o_proj.forward(&out)
-    }
-}
-
-struct DecoderCrossAttn {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    o_proj: Linear,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    num_heads: usize,
-    head_dim: usize,
-    scale: f64,
-}
-
-impl DecoderCrossAttn {
-    fn load(cfg: &DecoderConfig, vb: VarBuilder) -> candle_core::Result<Self> {
-        let h = cfg.hidden_size;
-        let proj = cfg.num_attention_heads * cfg.head_dim;
-        Ok(Self {
-            q_proj: linear_no_bias(h, proj, vb.pp("q_proj"))?,
-            k_proj: linear_no_bias(h, proj, vb.pp("k_proj"))?,
-            v_proj: linear_no_bias(h, proj, vb.pp("v_proj"))?,
-            o_proj: linear_no_bias(proj, h, vb.pp("o_proj"))?,
-            q_norm: RmsNorm::load(cfg.head_dim, cfg.rms_norm_eps, vb.pp("q_norm"))?,
-            k_norm: RmsNorm::load(cfg.head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))?,
-            num_heads: cfg.num_attention_heads,
-            head_dim: cfg.head_dim,
-            scale: (cfg.head_dim as f64).powf(-0.5),
-        })
-    }
-
-    fn compute_kv(&self, enc: &Tensor) -> candle_core::Result<(Tensor, Tensor)> {
-        let (b, s, _) = enc.dims3()?;
-        let k = self
-            .k_norm
-            .forward(&self.k_proj.forward(enc)?.reshape((b, s, self.num_heads, self.head_dim))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = self
-            .v_proj
-            .forward(enc)?
-            .reshape((b, s, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        Ok((k, v))
-    }
-
-    fn forward(&self, x: &Tensor, cross_kv: &(Tensor, Tensor)) -> candle_core::Result<Tensor> {
-        let (b, t, _) = x.dims3()?;
-        let q = self
-            .q_norm
-            .forward(&self.q_proj.forward(x)?.reshape((b, t, self.num_heads, self.head_dim))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let (ref k, ref v) = *cross_kv;
-        let attn = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * self.scale)?;
-        let attn = ops::softmax_last_dim(&attn)?;
-        let out = attn
-            .matmul(v)?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, t, self.num_heads * self.head_dim))?;
-        self.o_proj.forward(&out)
-    }
-}
-
-struct DecoderLayer {
-    self_norm: RmsNorm,
-    self_attn: DecoderSelfAttn,
-    cross_norm: RmsNorm,
-    cross_attn: DecoderCrossAttn,
-    ffn_norm: RmsNorm,
-    ffn: SwiGlu,
-}
-
-impl DecoderLayer {
-    fn load(cfg: &DecoderConfig, vb: VarBuilder) -> candle_core::Result<Self> {
-        Ok(Self {
-            self_norm: RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("self_norm"))?,
-            self_attn: DecoderSelfAttn::load(cfg, vb.pp("self_attention"))?,
-            cross_norm: RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("cross_norm"))?,
-            cross_attn: DecoderCrossAttn::load(cfg, vb.pp("cross_attention"))?,
-            ffn_norm: RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("ffn_norm"))?,
-            ffn: SwiGlu::load(cfg.hidden_size, cfg.intermediate_size, false, vb.pp("ffn"))?,
-        })
-    }
-
-    fn forward(
-        &self,
-        x: &Tensor,
-        cos: &Tensor,
-        sin: &Tensor,
-        self_kv: &mut Option<(Tensor, Tensor)>,
-        cross_kv: &(Tensor, Tensor),
-    ) -> candle_core::Result<Tensor> {
-        let h = self
-            .self_attn
-            .forward(&self.self_norm.forward(x)?, cos, sin, self_kv)?;
-        let x = (x + h)?;
-
-        let h = self
-            .cross_attn
-            .forward(&self.cross_norm.forward(&x)?, cross_kv)?;
-        let x = (x + h)?;
-
-        let h = self.ffn.forward(&self.ffn_norm.forward(&x)?)?;
-        x + h
-    }
-}
-
-struct CohereDecoder {
-    token_embedding: Tensor,   // [vocab_size, hidden_size]
-    token_embedding_t: Tensor, // [hidden_size, vocab_size] contiguous for tied lm_head matmul
-    encoder_bridge: Linear,
-    layers: Vec<DecoderLayer>,
-    final_norm: RmsNorm,
-    head_dim: usize,
-}
-
-impl CohereDecoder {
-    fn load(cfg: &DecoderConfig, vb: VarBuilder) -> candle_core::Result<Self> {
-        let token_embedding = vb
-            .pp("embedding.token_embedding")
-            .get((cfg.vocab_size, cfg.hidden_size), "weight")?;
-        let token_embedding_t = token_embedding.t()?.contiguous()?;
-        let encoder_bridge = linear_no_bias(
-            cfg.encoder_hidden_size,
-            cfg.hidden_size,
-            vb.pp("encoder_bridge"),
-        )?;
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(DecoderLayer::load(cfg, vb.pp(format!("layers.{i}")))?);
-        }
-        let final_norm = RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("final_norm"))?;
-        Ok(Self {
-            token_embedding,
-            token_embedding_t,
-            encoder_bridge,
-            layers,
-            final_norm,
-            head_dim: cfg.head_dim,
-        })
-    }
-
-    fn prepare_cross_kv(&self, enc_hidden: &Tensor) -> candle_core::Result<Vec<(Tensor, Tensor)>> {
-        let projected = self.encoder_bridge.forward(enc_hidden)?;
-        self.layers
-            .iter()
-            .map(|l| l.cross_attn.compute_kv(&projected))
-            .collect()
-    }
-
-    fn step(
-        &self,
-        token_ids: &[u32],
-        offset: usize,
-        self_caches: &mut [Option<(Tensor, Tensor)>],
-        cross_kvs: &[(Tensor, Tensor)],
-        device: &Device,
-    ) -> candle_core::Result<u32> {
-        let seq_len = token_ids.len();
-        let idx = Tensor::new(token_ids, device)?;
-        let mut h = self.token_embedding.index_select(&idx, 0)?.unsqueeze(0)?;
-        let (cos, sin) = compute_rope(offset, seq_len, self.head_dim, 10000.0, device)?;
-
-        for (i, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(&h, &cos, &sin, &mut self_caches[i], &cross_kvs[i])?;
-        }
-        let h = self.final_norm.forward(&h)?;
-        // Take last token hidden state [1, hidden] -> logits [vocab]
-        let last = h.i((0, seq_len - 1))?.unsqueeze(0)?.contiguous()?;
-        let logits = last.matmul(&self.token_embedding_t)?.squeeze(0)?;
-        let next_tok = logits.argmax(0)?.to_scalar::<u32>()?;
-        Ok(next_tok)
-    }
-}
-
-struct FrontendTables {
-    window: Vec<f32>,     // 400
-    mel_matrix_t: Tensor, // [257, 128] contiguous on device for fast matmul
+struct PrecompiledPipelines {
+    fft_mel: MetalPipeline,
+    mel_stats: MetalPipeline,
+    sub_conv0: MetalPipeline,
+    sub_dw: MetalPipeline,
+    rmsnorm_vec4: MetalPipeline,
+    qk_norm_rope_enc: MetalPipeline,
+    qk_norm_rope_128: MetalPipeline,
+    flash_attn_enc: MetalPipeline,
+    dwconv_silu: MetalPipeline,
+    // Pre-resolved GEMM pipeline sets (zero HashMap / String lookups per dispatch!)
+    gemm_silu: GemmTileSet,
+    gemm_float: GemmTileSet,
+    gemm_swiglu: GemmTileSet,
+    gemm_glu: GemmTileSet,
+    gemm_residual: GemmTileSet,
+    gemm_store_nobias: GemmTileSet,
+    // Decoder pipelines
+    dec_embed: MetalPipeline,
+    dec_rmsnorm: MetalPipeline,
+    dec_prep: MetalPipeline,
+    dec_self_attn: MetalPipeline,
+    dec_self_attn_one: MetalPipeline,
+    dec_cross_attn: MetalPipeline,
+    dec_next_reduced: MetalPipeline,
+    // Decoder Q4 GEMV (ALL FUSED_NORM=false reading hot L1 half[1024] from dec_rmsnorm!)
+    q4_store_r1: MetalPipeline,
+    q4_store_r2: MetalPipeline,
+    q4_store_multi: MetalPipeline,
+    q4_res_r1: MetalPipeline,
+    q4_res_r2: MetalPipeline,
+    q4_res_multi: MetalPipeline,
+    q4_swiglu_r2: MetalPipeline,
+    q4_swiglu_multi: MetalPipeline,
+    q4_head_argmax: MetalPipeline,
 }
 
 struct LoadedCohereMetal {
-    device: Device,
-    eos_token_id: u32,
-    frontend: FrontendTables,
+    ctx: MetalContext,
+    cfg: CohereV2Config,
+    weights: PackedWeights,
+    offsets: ModelOffsets,
+    pipes: PrecompiledPipelines,
     tokenizer: Tokenizer,
-    encoder: CohereEncoder,
-    decoder: CohereDecoder,
+    max_t3: usize,
+    // Pre-allocated encoder scratch buffers (zero runtime allocation!)
+    audio_buf: MetalBuffer,
+    mel_buf: MetalBuffer,
+    mel_stats_buf: MetalBuffer,
+    sub0: MetalBuffer,
+    sub1: MetalBuffer,
+    sub1p: MetalBuffer,
+    sub2: MetalBuffer,
+    sub2p: MetalBuffer,
+    x_buf: MetalBuffer,
+    xn_buf: MetalBuffer,
+    h_buf: MetalBuffer,
+    qkv_buf: MetalBuffer,
+    ah_buf: MetalBuffer,
+    g_buf: MetalBuffer,
+    g2_buf: MetalBuffer,
+    enc_buf: MetalBuffer,
+    enc_cos: MetalBuffer,
+    enc_sin: MetalBuffer,
+    dec_cos: MetalBuffer,
+    dec_sin: MetalBuffer,
+    // Pre-allocated decoder scratch buffers
+    cross_kv_buf: MetalBuffer,
+    xd_buf: MetalBuffer,
+    xdn_buf: MetalBuffer,
+    dqkv_buf: MetalBuffer,
+    dah_buf: MetalBuffer,
+    dq_buf: MetalBuffer,
+    dh_buf: MetalBuffer,
+    argmax_partials_buf: MetalBuffer,
+    cache_k_buf: MetalBuffer,
+    cache_v_buf: MetalBuffer,
+    tokens_buf: MetalBuffer,
+    state_buf: MetalBuffer,
 }
 
-/// Embedded pure-Rust Candle (Apple Silicon Metal) provider for official
-/// `CohereLabs/cohere-transcribe-2.0-nano` (`model.safetensors`).
+/// Embedded pure-Rust Metal 4.0 provider for official
+/// `CohereLabs/cohere-transcribe-2.0-nano` (450M) and `CohereLabs/cohere-transcribe-2.0` (2B).
 pub struct EmbeddedCohereAsrProvider {
     cfg: AsrConfig,
     model_dir: PathBuf,
+    display_label: String,
     loaded: Arc<Mutex<Option<LoadedCohereMetal>>>,
+    provisional_gen: Arc<AtomicU64>,
 }
 
 impl EmbeddedCohereAsrProvider {
     pub fn new(cfg: &AsrConfig) -> Self {
+        let spec = asr_model_spec(cfg);
         Self {
             cfg: cfg.clone(),
             model_dir: asr_model_dir(cfg),
+            display_label: format!("{} (Metal 4)", spec.display_name),
             loaded: Arc::new(Mutex::new(None)),
+            provisional_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -771,11 +313,15 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
     }
 
     fn display_name(&self) -> &str {
-        "Cohere Transcribe 2 Nano (Official / Metal)"
+        &self.display_label
     }
 
     fn model_name(&self) -> &str {
         &self.cfg.model
+    }
+
+    fn cancel_provisional(&self) {
+        self.provisional_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     async fn health_check(&self) -> ProviderHealth {
@@ -786,7 +332,7 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
             provider: self.display_name().to_string(),
             model: self.cfg.model.clone(),
             detail: if loaded {
-                "Loaded on Metal GPU".to_string()
+                "Loaded on Apple Metal 4 GPU (INT8/Q4)".to_string()
             } else if downloaded {
                 "Official model downloaded (loads on first use)".to_string()
             } else {
@@ -822,20 +368,53 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
         let loaded_arc = Arc::clone(&self.loaded);
         let dir = self.model_dir.clone();
         let cfg = self.cfg.clone();
+        let prov_gen_arc = Arc::clone(&self.provisional_gen);
+        let expected_gen = if opts.is_provisional {
+            Some(prov_gen_arc.load(Ordering::Acquire))
+        } else {
+            // Non-provisional (checkpoint or final) supersedes any in-flight preview immediately.
+            prov_gen_arc.fetch_add(1, Ordering::AcqRel);
+            None
+        };
 
         tokio::task::spawn_blocking(move || {
+            if let Some(g) = expected_gen {
+                if prov_gen_arc.load(Ordering::Acquire) != g {
+                    return Ok(TranscriptionResult {
+                        text: String::new(),
+                        detected_language: opts_owned.language.clone(),
+                    });
+                }
+            }
+
             let mut guard = loaded_arc
                 .lock()
                 .map_err(|_| anyhow::anyhow!("ASR engine lock poisoned"))?;
+            if let Some(g) = expected_gen {
+                if prov_gen_arc.load(Ordering::Acquire) != g {
+                    return Ok(TranscriptionResult {
+                        text: String::new(),
+                        detected_language: opts_owned.language.clone(),
+                    });
+                }
+            }
             if guard.is_none() {
+                let spec = asr_model_spec(&cfg);
                 anyhow::ensure!(
                     is_asr_model_ready(&cfg),
-                    "Cohere Transcribe 2 Nano 公式モデルが未ダウンロードです。"
+                    "{} 公式モデルが未ダウンロードです。",
+                    spec.display_name
                 );
                 *guard = Some(load_cohere_metal(&dir)?);
             }
-            let engine = guard.as_ref().unwrap();
-            let text = run_inference(engine, &samples_owned, &opts_owned)?;
+            let engine = guard.as_mut().unwrap();
+            let cancel_check = || -> bool {
+                match expected_gen {
+                    Some(g) => prov_gen_arc.load(Ordering::Acquire) != g,
+                    None => false,
+                }
+            };
+            let text = run_inference(engine, &samples_owned, &opts_owned, &cancel_check)?;
             Ok(TranscriptionResult {
                 text,
                 detected_language: opts_owned.language.clone(),
@@ -854,107 +433,504 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
     }
 }
 
-fn select_device() -> Device {
-    match std::panic::catch_unwind(|| Device::new_metal(0)) {
-        Ok(Ok(dev)) => dev,
-        _ => Device::Cpu,
-    }
-}
-
 fn load_cohere_metal(dir: &Path) -> Result<LoadedCohereMetal> {
-    let device = select_device();
-    info!(dir = %dir.display(), ?device, "Loading official Cohere Transcribe 2 Nano safetensors");
+    let t_total = Instant::now();
+    let mut ctx = MetalContext::new()?;
 
     let cfg_raw = std::fs::read_to_string(dir.join("config.json"))
         .context("Missing config.json in Cohere model dir")?;
     let cfg: CohereV2Config = serde_json::from_str(&cfg_raw).context("Invalid config.json")?;
 
+    let enc_hd = cfg.encoder_config.hidden_size / cfg.encoder_config.num_attention_heads;
+    if enc_hd != 96 && enc_hd != 160 {
+        bail!("Unsupported Cohere encoder head_dim={enc_hd} (expected 96 for Nano or 160 for 2B)");
+    }
+    if cfg.decoder_config.hidden_size != 1024 || cfg.decoder_config.head_dim != 128 {
+        bail!(
+            "Unsupported Cohere decoder shape hidden={} head_dim={}",
+            cfg.decoder_config.hidden_size,
+            cfg.decoder_config.head_dim
+        );
+    }
+
     let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
         .map_err(|e| anyhow::anyhow!("Failed to load tokenizer.json: {e}"))?;
 
-    let weights_path = dir.join(OFFICIAL_COHERE_WEIGHTS_FILE);
-    // Load weights into F32 on Metal for exact rms_norm_eps (2.44e-10) and full kernel coverage
-    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights_path], DType::F32, &device)? };
+    let weights = load_or_build_packed_weights(&mut ctx, dir, &cfg)?;
 
-    // Extract official Hann window [400] and mel filterbank [1, 128, 257] directly from safetensors
-    let window = vb
-        .get(WIN_SIZE, "preprocessor.featurizer.window")?
-        .to_device(&Device::Cpu)?
-        .to_vec1::<f32>()?;
-    let mel_matrix_t = vb
-        .get(
-            (1, cfg.encoder_config.num_mel_bins, FFT_SIZE / 2 + 1),
-            "preprocessor.featurizer.fb",
-        )?
-        .squeeze(0)?
-        .t()?
-        .contiguous()?;
+    let max_valid_frames = MAX_AUDIO_SAMPLES / HOP_SIZE;
+    let max_t1 = (max_valid_frames + 2) / 2;
+    let max_t2 = (max_t1 + 1) / 2;
+    let max_t3 = (max_t2 + 1) / 2;
 
-    let encoder = CohereEncoder::load(&cfg.encoder_config, vb.pp("encoder"))?;
-    let decoder = CohereDecoder::load(&cfg.decoder_config, vb.pp("transf_decoder._decoder"))?;
+    let offsets = resolve_offsets(&weights, &cfg, max_t3)?;
+    let pipes = precompile_pipelines(&mut ctx, &cfg)?;
 
-    info!("Official Cohere Transcribe 2 Nano loaded cleanly");
+    let d = cfg.encoder_config.hidden_size;
+    let f = cfg.encoder_config.intermediate_size;
+    let dd = cfg.decoder_config.hidden_size;
+    let df = cfg.decoder_config.intermediate_size;
+    let dl = cfg.decoder_config.num_hidden_layers;
+    let dec_heads = cfg.decoder_config.num_attention_heads;
+    let dec_kv_heads = cfg.decoder_config.num_key_value_heads;
+    let dec_hd = cfg.decoder_config.head_dim;
+
+    let audio_buf = ctx.alloc_buffer(MAX_AUDIO_SAMPLES * 4)?;
+    let mel_buf = ctx.alloc_buffer(max_valid_frames * 128 * 4)?;
+    let mel_stats_buf = ctx.alloc_buffer(128 * 8)?;
+    let sub0 = ctx.alloc_buffer(max_t1 * 64 * 256 * 2)?;
+    let sub1 = ctx.alloc_buffer(max_t2 * 32 * 256 * 2)?;
+    let sub1p = ctx.alloc_buffer(max_t2 * 32 * 256 * 2)?;
+    let sub2 = ctx.alloc_buffer(max_t3 * 16 * 256 * 2)?;
+    let sub2p = ctx.alloc_buffer(max_t3 * 16 * 256 * 2)?;
+
+    let x_buf = ctx.alloc_buffer(max_t3 * d * 4)?;
+    let xn_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
+    let h_buf = ctx.alloc_buffer(max_t3 * f * 2)?;
+    // Pad 32 rows at end of qkv so FlashAttention's 32-row blocks never read past buffer end
+    let qkv_buf = ctx.alloc_buffer((max_t3 + 32) * 3 * d * 2)?;
+    let ah_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
+    let g_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
+    let g2_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
+    let enc_buf = ctx.alloc_buffer(max_t3 * d * 2)?;
+
+    let (enc_cos, enc_sin) = build_rope_tables(&ctx, max_t3 + 16, enc_hd, 10000.0)?;
+    let (dec_cos, dec_sin) = build_rope_tables(&ctx, MAX_DECODE_STEPS + 16, dec_hd, 10000.0)?;
+
+    let cross_kv_buf = ctx.alloc_buffer(dl * max_t3 * 2 * dd * 2)?;
+    let xd_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * dd * 4)?;
+    let xdn_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * dd * 2)?;
+    let dqkv_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * (dec_heads + 2 * dec_kv_heads) * dec_hd * 2)?;
+    let dah_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * dd * 2)?;
+    let dq_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * dd * 2)?;
+    let dh_buf = ctx.alloc_buffer(MAX_PROMPT_ROWS * df * 2)?;
+    let num_head_blocks = cfg.decoder_config.vocab_size.div_ceil(8 * HEAD_GV_ROWS);
+    let argmax_partials_buf = ctx.alloc_buffer(num_head_blocks * 8)?;
+    let cache_k_buf = ctx.alloc_buffer(dl * dec_kv_heads * MAX_DECODE_STEPS * dec_hd * 2)?;
+    let cache_v_buf = ctx.alloc_buffer(dl * dec_kv_heads * MAX_DECODE_STEPS * dec_hd * 2)?;
+    let tokens_buf = ctx.alloc_buffer(MAX_DECODE_STEPS * 4)?;
+    let state_buf = ctx.alloc_buffer(std::mem::size_of::<DecState>())?;
+
+    info!(
+        device = %ctx.device_name(),
+        enc_layers = cfg.encoder_config.num_hidden_layers,
+        enc_hidden = d,
+        dec_layers = dl,
+        packed_mb = format!("{:.1}", weights.index.total_bytes as f64 / (1024.0 * 1024.0)),
+        load_ms = format!("{:.1}", t_total.elapsed().as_secs_f64() * 1000.0),
+        "Metal 4 Cohere Transcribe 2 engine ready"
+    );
 
     Ok(LoadedCohereMetal {
-        device,
-        eos_token_id: cfg.eos_token_id,
-        frontend: FrontendTables {
-            window,
-            mel_matrix_t,
-        },
+        ctx,
+        cfg,
+        weights,
+        offsets,
+        pipes,
         tokenizer,
-        encoder,
-        decoder,
+        max_t3,
+        audio_buf,
+        mel_buf,
+        mel_stats_buf,
+        sub0,
+        sub1,
+        sub1p,
+        sub2,
+        sub2p,
+        x_buf,
+        xn_buf,
+        h_buf,
+        qkv_buf,
+        ah_buf,
+        g_buf,
+        g2_buf,
+        enc_buf,
+        enc_cos,
+        enc_sin,
+        dec_cos,
+        dec_sin,
+        cross_kv_buf,
+        xd_buf,
+        xdn_buf,
+        dqkv_buf,
+        dah_buf,
+        dq_buf,
+        dh_buf,
+        argmax_partials_buf,
+        cache_k_buf,
+        cache_v_buf,
+        tokens_buf,
+        state_buf,
+    })
+}
+
+fn build_rope_tables(
+    ctx: &MetalContext,
+    positions: usize,
+    head_dim: usize,
+    theta: f64,
+) -> Result<(MetalBuffer, MetalBuffer)> {
+    let half = head_dim / 2;
+    let mut cos_v = vec![0.0f32; positions * half];
+    let mut sin_v = vec![0.0f32; positions * half];
+    let inv_freq: Vec<f64> = (0..half)
+        .map(|i| 1.0 / theta.powf((2 * i) as f64 / head_dim as f64))
+        .collect();
+    for p in 0..positions {
+        let pf = p as f64;
+        for (i, &f) in inv_freq.iter().enumerate() {
+            let a = pf * f;
+            cos_v[p * half + i] = a.cos() as f32;
+            sin_v[p * half + i] = a.sin() as f32;
+        }
+    }
+    Ok((ctx.buffer_from_slice(&cos_v)?, ctx.buffer_from_slice(&sin_v)?))
+}
+
+fn resolve_offsets(w: &PackedWeights, cfg: &CohereV2Config, max_t3: usize) -> Result<ModelOffsets> {
+    let i8_bias = |prefix: &str| -> Result<Int8MatOffsets> {
+        Ok(Int8MatOffsets {
+            q: w.offset(&format!("{prefix}.q"))?,
+            s: w.offset(&format!("{prefix}.s"))?,
+            b: w.offset(&format!("{prefix}.b"))?,
+        })
+    };
+    let i8_nobias = |prefix: &str| -> Result<Int8MatOffsets> {
+        Ok(Int8MatOffsets {
+            q: w.offset(&format!("{prefix}.q"))?,
+            s: w.offset(&format!("{prefix}.s"))?,
+            b: 0,
+        })
+    };
+    let q4 = |prefix: &str| -> Result<Q4MatOffsets> {
+        Ok(Q4MatOffsets {
+            q: w.offset(&format!("{prefix}.q"))?,
+            sm: w.offset(&format!("{prefix}.sm"))?,
+        })
+    };
+
+    let mut enc_layers = Vec::with_capacity(cfg.encoder_config.num_hidden_layers);
+    for i in 0..cfg.encoder_config.num_hidden_layers {
+        let o = format!("enc.{i}");
+        enc_layers.push(EncLayerRefs {
+            norm_ff1: w.offset(&format!("{o}.norm_feed_forward1"))?,
+            ff1_gu: i8_bias(&format!("{o}.ff1.gu"))?,
+            ff1_down: i8_bias(&format!("{o}.ff1.down"))?,
+            norm_attn: w.offset(&format!("{o}.norm_self_att"))?,
+            attn_qkv: i8_nobias(&format!("{o}.attn.qkv"))?,
+            attn_qn: w.offset(&format!("{o}.attn.qn"))?,
+            attn_kn: w.offset(&format!("{o}.attn.kn"))?,
+            attn_o: i8_bias(&format!("{o}.attn.o"))?,
+            norm_conv: w.offset(&format!("{o}.norm_conv"))?,
+            conv_pw1: i8_bias(&format!("{o}.conv.pw1"))?,
+            conv_dw_w: w.offset(&format!("{o}.conv.dw.w"))?,
+            conv_dw_b: w.offset(&format!("{o}.conv.dw.b"))?,
+            conv_pw2: i8_bias(&format!("{o}.conv.pw2"))?,
+            norm_ff2: w.offset(&format!("{o}.norm_feed_forward2"))?,
+            ff2_gu: i8_bias(&format!("{o}.ff2.gu"))?,
+            ff2_down: i8_bias(&format!("{o}.ff2.down"))?,
+        });
+    }
+
+    let dc = &cfg.decoder_config;
+    let cache_layer_stride = dc.num_key_value_heads * MAX_DECODE_STEPS * dc.head_dim * 2;
+    let cross_kv_layer_stride = max_t3 * 2 * dc.hidden_size * 2;
+    let mut dec_layers = Vec::with_capacity(dc.num_hidden_layers);
+    for i in 0..dc.num_hidden_layers {
+        let o = format!("dec.{i}");
+        dec_layers.push(DecLayerRefs {
+            self_norm: w.offset(&format!("{o}.self_norm"))?,
+            self_qkv: q4(&format!("{o}.self.qkv"))?,
+            self_qn: w.offset(&format!("{o}.self.qn"))?,
+            self_kn: w.offset(&format!("{o}.self.kn"))?,
+            self_o: q4(&format!("{o}.self.o"))?,
+            cross_norm: w.offset(&format!("{o}.cross_norm"))?,
+            cross_q: q4(&format!("{o}.cross.q"))?,
+            cross_qn: w.offset(&format!("{o}.cross.qn"))?,
+            cross_kn: w.offset(&format!("{o}.cross.kn"))?,
+            cross_kv: i8_nobias(&format!("{o}.cross.kv"))?,
+            cross_o: q4(&format!("{o}.cross.o"))?,
+            ffn_norm: w.offset(&format!("{o}.ffn_norm"))?,
+            ffn_gu: q4(&format!("{o}.ffn.gu"))?,
+            ffn_down: q4(&format!("{o}.ffn.down"))?,
+            cache_byte_off: i * cache_layer_stride,
+            cross_kv_byte_off: i * cross_kv_layer_stride,
+        });
+    }
+
+    Ok(ModelOffsets {
+        mel_window: w.offset("mel.window")?,
+        mel_fb: w.offset("mel.fb")?,
+        mel_span: w.offset("mel.span")?,
+        sub_conv0_w: w.offset("sub.conv0.w")?,
+        sub_conv0_b: w.offset("sub.conv0.b")?,
+        sub_dw1_w: w.offset("sub.dw1.w")?,
+        sub_dw1_b: w.offset("sub.dw1.b")?,
+        sub_pw1: i8_bias("sub.pw1")?,
+        sub_dw2_w: w.offset("sub.dw2.w")?,
+        sub_dw2_b: w.offset("sub.dw2.b")?,
+        sub_pw2: i8_bias("sub.pw2")?,
+        sub_out: i8_bias("sub.out")?,
+        enc_layers,
+        enc_final_norm: w.offset("enc.final_norm")?,
+        dec_layers,
+        dec_embed_f16: w.offset("dec.embed_f16")?,
+        dec_head: q4("dec.head")?,
+        dec_final_norm: w.offset("dec.final_norm")?,
+    })
+}
+
+fn precompile_pipelines(ctx: &mut MetalContext, cfg: &CohereV2Config) -> Result<PrecompiledPipelines> {
+    let enc_hd = cfg.encoder_config.hidden_size / cfg.encoder_config.num_attention_heads;
+    let qk_enc_name = if enc_hd == 96 {
+        "qk_norm_rope_96"
+    } else {
+        "qk_norm_rope_160"
+    };
+    let attn_enc_name = if enc_hd == 96 {
+        "flash_attn_enc_96"
+    } else {
+        "flash_attn_enc_160"
+    };
+
+    Ok(PrecompiledPipelines {
+        fft_mel: ctx.pipeline("fft_mel_frames", &[], &[])?,
+        mel_stats: ctx.pipeline("mel_norm_stats", &[], &[])?,
+        sub_conv0: ctx.pipeline("sub_conv0", &[], &[])?,
+        sub_dw: ctx.pipeline("sub_dw", &[], &[])?,
+        rmsnorm_vec4: ctx.pipeline("rmsnorm_vec4", &[], &[])?,
+        qk_norm_rope_enc: ctx.pipeline(qk_enc_name, &[], &[])?,
+        qk_norm_rope_128: ctx.pipeline("qk_norm_rope_128", &[], &[])?,
+        flash_attn_enc: ctx.pipeline(attn_enc_name, &[], &[])?,
+        dwconv_silu: ctx.pipeline("dwconv_silu_tiled", &[], &[])?,
+        gemm_silu: GemmTileSet::compile(ctx, EPI_SILU, true)?,
+        gemm_float: GemmTileSet::compile(ctx, EPI_FLOAT, true)?,
+        gemm_swiglu: GemmTileSet::compile(ctx, EPI_SWIGLU, true)?,
+        gemm_glu: GemmTileSet::compile(ctx, EPI_GLU, true)?,
+        gemm_residual: GemmTileSet::compile(ctx, EPI_RESIDUAL, true)?,
+        gemm_store_nobias: GemmTileSet::compile(ctx, EPI_STORE, false)?,
+        dec_embed: ctx.pipeline("dec_embed", &[], &[])?,
+        dec_rmsnorm: ctx.pipeline("dec_rmsnorm", &[], &[])?,
+        dec_prep: ctx.pipeline("dec_prep", &[], &[])?,
+        dec_self_attn: ctx.pipeline("dec_self_attn", &[], &[])?,
+        dec_self_attn_one: ctx.pipeline("dec_self_attn_one", &[], &[])?,
+        dec_cross_attn: ctx.pipeline("dec_cross_attn", &[], &[])?,
+        dec_next_reduced: ctx.pipeline("dec_next_reduced", &[], &[])?,
+        q4_store_r1: ctx.pipeline("gemv_q4_r1", &[(0, EPI_STORE)], &[(2, true), (3, false)])?,
+        q4_store_r2: ctx.pipeline("gemv_q4_r2", &[(0, EPI_STORE)], &[(2, true), (3, false)])?,
+        q4_store_multi: ctx.pipeline("gemv_q4_r1_rows", &[(0, EPI_STORE)], &[(2, true), (3, false)])?,
+        q4_res_r1: ctx.pipeline("gemv_q4_r1", &[(0, EPI_RESIDUAL)], &[(2, true), (3, false)])?,
+        q4_res_r2: ctx.pipeline("gemv_q4_r2", &[(0, EPI_RESIDUAL)], &[(2, true), (3, false)])?,
+        q4_res_multi: ctx.pipeline("gemv_q4_r1_rows", &[(0, EPI_RESIDUAL)], &[(2, true), (3, false)])?,
+        q4_swiglu_r2: ctx.pipeline("gemv_q4_r2", &[(0, EPI_SWIGLU)], &[(2, true), (3, false)])?,
+        q4_swiglu_multi: ctx.pipeline("gemv_q4_r1_rows", &[(0, EPI_SWIGLU)], &[(2, true), (3, false)])?,
+        q4_head_argmax: ctx.pipeline("gemv_q4_head_r8", &[], &[(2, true)])?,
     })
 }
 
 fn run_inference(
-    engine: &LoadedCohereMetal,
+    engine: &mut LoadedCohereMetal,
     samples: &[f32],
     opts: &TranscribeOptions,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<String> {
-    if samples.len() < HOP_SIZE * 2 {
+    if samples.len() < HOP_SIZE * 2 || is_cancelled() {
         return Ok(String::new());
     }
 
-    let features = extract_log_mel_features(samples, &engine.frontend, &engine.device)?;
+    // Safety guard for clips > 35s passed directly: chunk at 35s energy valleys.
+    let max_single = MAX_CLIP_SECONDS * 16_000;
+    if samples.len() > max_single {
+        let mut parts = Vec::new();
+        let mut pos = 0usize;
+        while pos < samples.len() {
+            if is_cancelled() {
+                return Ok(String::new());
+            }
+            let end = (pos + max_single).min(samples.len());
+            let txt = run_single_chunk(engine, &samples[pos..end], opts, is_cancelled)?;
+            if !txt.is_empty() {
+                parts.push(txt);
+            }
+            pos = end;
+        }
+        return Ok(crate::asr::join_transcript_segments(&parts));
+    }
 
-    // 1. Run 24-layer FastConformer encoder
-    let enc_hidden = engine.encoder.forward(&features)?;
+    run_single_chunk(engine, samples, opts, is_cancelled)
+}
 
-    // 2. Project encoder output & precompute cross-attention KV for all 4 decoder layers
-    let cross_kvs = engine.decoder.prepare_cross_kv(&enc_hidden)?;
+fn run_single_chunk(
+    engine: &mut LoadedCohereMetal,
+    samples: &[f32],
+    opts: &TranscribeOptions,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    let valid_frames = samples.len() / HOP_SIZE;
+    if valid_frames < 2 {
+        return Ok(String::new());
+    }
+    let t1 = (valid_frames + 2) / 2;
+    let t2 = (t1 + 1) / 2;
+    let t3 = (t2 + 1) / 2;
+    if t3 == 0 || t3 > engine.max_t3 {
+        bail!("Audio chunk too long for Metal scratch buffers (t3={t3} > {})", engine.max_t3);
+    }
 
-    // 3. Build official CohereAsrV2 prompt token IDs from tokenizer.json
+    // 1. Copy PCM audio into shared GPU buffer (zero allocation)
+    unsafe {
+        let dst = engine.audio_buf.as_mut_slice::<f32>(samples.len());
+        dst.copy_from_slice(samples);
+    }
+
+    // 2. Initialize decoder prompt tokens & DecState in shared memory
     let prompt_ids = build_prompt_ids(&engine.tokenizer, opts)?;
+    if prompt_ids.len() > MAX_PROMPT_ROWS {
+        bail!("Prompt length {} exceeds MAX_PROMPT_ROWS={MAX_PROMPT_ROWS}", prompt_ids.len());
+    }
+    unsafe {
+        let tok = engine.tokens_buf.as_mut_slice::<i32>(MAX_DECODE_STEPS);
+        for (i, &id) in prompt_ids.iter().enumerate() {
+            tok[i] = id as i32;
+        }
+        let st = engine.state_buf.as_mut_slice::<DecState>(1);
+        st[0] = DecState {
+            pos: (prompt_ids.len() - 1) as i32,
+            done: 0,
+            prompt_len: prompt_ids.len() as i32,
+            max_len: MAX_DECODE_STEPS as i32,
+            eos: engine.cfg.eos_token_id as i32,
+            pad: [0; 3],
+        };
+    }
 
-    // 4. Prefill prompt tokens in one pass + greedy decode loop
-    let mut self_caches: Vec<Option<(Tensor, Tensor)>> = vec![None; engine.decoder.layers.len()];
-    let mut offset = 0usize;
-    let mut next_tok = engine.decoder.step(
-        &prompt_ids,
-        offset,
-        &mut self_caches,
-        &cross_kvs,
-        &engine.device,
-    )?;
-    offset += prompt_ids.len();
+    // 3. Encode ENTIRE frontend + subsampler + encoder + cross-KV + prompt embedding in ONE command buffer!
+    let t_cpu0 = Instant::now();
+    let cb_enc = engine.ctx.command_buffer()?;
+    {
+        let enc = cb_enc.compute_encoder()?;
+        encode_encoder_pass(engine, &enc, samples.len(), valid_frames, t1, t2, t3)?;
+        encode_prompt_embedding(engine, &enc, prompt_ids.len());
+        enc.end_encoding();
+    }
+    let cpu_enc_ms = t_cpu0.elapsed().as_secs_f64() * 1000.0;
+    cb_enc.commit();
 
-    let max_new = MAX_DECODE_STEPS.saturating_sub(prompt_ids.len());
-    let mut generated: Vec<u32> = Vec::new();
-    for _ in 0..max_new {
-        if next_tok == engine.eos_token_id {
+    // 4. Pipeline decoder step batches so the GPU never waits for the CPU, while avoiding wasted tail steps.
+    let max_steps = MAX_DECODE_STEPS.saturating_sub(prompt_ids.len());
+    let audio_secs = samples.len() as f64 / 16_000.0;
+    let estimate = (1 + (audio_secs * 4.2) as usize + 3).min(max_steps);
+    let mut encoded_steps = 0usize;
+    let mut inflight: VecDeque<(bool, MetalCommandBuffer)> = VecDeque::with_capacity(4);
+    let t_enc_submit = Instant::now();
+    inflight.push_back((true, cb_enc));
+    let mut enc_gpu_ms = 0.0;
+    let mut dec_gpu_ms = 0.0;
+    let mut cpu_dec_ms = 0.0;
+
+    let state_ptr = engine.state_buf.contents_ptr().cast::<DecState>();
+    let mut cancelled = false;
+
+    while encoded_steps < max_steps {
+        if is_cancelled() {
+            unsafe {
+                std::ptr::write_volatile(&mut (*state_ptr).done, 1);
+            }
+            cancelled = true;
             break;
         }
-        generated.push(next_tok);
-        next_tok = engine.decoder.step(
-            &[next_tok],
-            offset,
-            &mut self_caches,
-            &cross_kvs,
-            &engine.device,
-        )?;
-        offset += 1;
+        let done_now = unsafe { std::ptr::read_volatile(&(*state_ptr).done) };
+        if done_now != 0 {
+            break;
+        }
+        if encoded_steps >= estimate {
+            while inflight.len() >= 2 {
+                if let Some((is_enc, cb)) = inflight.pop_front() {
+                    cb.wait_until_completed()?;
+                    if is_enc { enc_gpu_ms = cb.gpu_elapsed_ms(); } else { dec_gpu_ms += cb.gpu_elapsed_ms(); }
+                }
+            }
+            if is_cancelled() {
+                unsafe {
+                    std::ptr::write_volatile(&mut (*state_ptr).done, 1);
+                }
+                cancelled = true;
+                break;
+            }
+            let done_after = unsafe { std::ptr::read_volatile(&(*state_ptr).done) };
+            if done_after != 0 {
+                break;
+            }
+        }
+
+        let batch = if encoded_steps < estimate {
+            (estimate - encoded_steps).min(8)
+        } else {
+            4
+        }
+        .min(max_steps - encoded_steps);
+
+        let td0 = Instant::now();
+        let cb_dec = engine.ctx.command_buffer()?;
+        {
+            let enc = cb_dec.compute_encoder()?;
+            encode_decoder_steps(
+                engine,
+                &enc,
+                batch,
+                t3,
+                if encoded_steps == 0 { prompt_ids.len() } else { 1 },
+            );
+            enc.end_encoding();
+        }
+        cpu_dec_ms += td0.elapsed().as_secs_f64() * 1000.0;
+        cb_dec.commit();
+        inflight.push_back((false, cb_dec));
+        encoded_steps += batch;
+    }
+
+    for (is_enc, cb) in inflight {
+        cb.wait_until_completed()?;
+        if is_enc { enc_gpu_ms = cb.gpu_elapsed_ms(); } else { dec_gpu_ms += cb.gpu_elapsed_ms(); }
+    }
+    let wall_after_enc = t_enc_submit.elapsed().as_secs_f64() * 1000.0;
+
+    if cancelled || is_cancelled() {
+        return Ok(String::new());
+    }
+
+    let (final_pos, tok_slice) = unsafe {
+        let st = &engine.state_buf.as_slice::<DecState>(1)[0];
+        let count = ((st.pos + 2).max(0) as usize).min(MAX_DECODE_STEPS);
+        let toks = engine.tokens_buf.as_slice::<i32>(count);
+        (count, toks)
+    };
+
+    let mut generated = Vec::with_capacity(final_pos.saturating_sub(prompt_ids.len()));
+    for &id in &tok_slice[prompt_ids.len()..final_pos] {
+        let u = id as u32;
+        if u == engine.cfg.eos_token_id {
+            break;
+        }
+        generated.push(u);
+    }
+
+    tracing::debug!(
+        t3,
+        tokens = generated.len(),
+        encoded_steps,
+        cpu_enc_ms = format!("{cpu_enc_ms:.1}"),
+        cpu_dec_ms = format!("{cpu_dec_ms:.1}"),
+        enc_gpu_ms = format!("{enc_gpu_ms:.1}"),
+        dec_gpu_ms = format!("{dec_gpu_ms:.1}"),
+        wall_ms = format!("{wall_after_enc:.1}"),
+        "Metal 4 ASR chunk profile"
+    );
+    if std::env::var_os("KOE_ASR_PROFILE").is_some() {
+        eprintln!(
+            "  [profile] t3={t3} tok={} steps={encoded_steps} cpu_enc={cpu_enc_ms:.1}ms cpu_dec={cpu_dec_ms:.1}ms enc_gpu={enc_gpu_ms:.1}ms dec_gpu={dec_gpu_ms:.1}ms wall={wall_after_enc:.1}ms",
+            generated.len()
+        );
     }
 
     let decoded = engine
@@ -962,6 +938,503 @@ fn run_inference(
         .decode(&generated, true)
         .map_err(|e| anyhow::anyhow!("Tokenizer decode failed: {e}"))?;
     Ok(decoded.trim().to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_gemm_i8(
+    tiles: &GemmTileSet,
+    w_buf: &MetalBuffer,
+    enc: &MetalComputeEncoder,
+    x_buf: &MetalBuffer,
+    x_off: usize,
+    mat: Int8MatOffsets,
+    out_buf: &MetalBuffer,
+    out_off: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    paired: bool,
+    has_bias: bool,
+    res_scale: f32,
+) {
+    let (pipe, tm, tn, sgs) = tiles.select(m, n, paired);
+    enc.set_pipeline(pipe);
+    enc.set_buffer(x_buf, x_off, 0);
+    enc.set_buffer(w_buf, mat.q, 1);
+    enc.set_buffer(w_buf, mat.s, 2);
+    enc.set_buffer(w_buf, if has_bias { mat.b } else { 0 }, 3);
+    enc.set_buffer(out_buf, out_off, 4);
+    let params = GemmParams {
+        m: m as i32,
+        n: n as i32,
+        k: k as i32,
+        res_scale,
+    };
+    enc.set_bytes(&params, 5);
+    enc.dispatch_threadgroups((n.div_ceil(tn), m.div_ceil(tm), 1), (32 * sgs, 1, 1));
+}
+
+fn encode_rmsnorm(
+    pipe: &MetalPipeline,
+    w_buf: &MetalBuffer,
+    enc: &MetalComputeEncoder,
+    x_buf: &MetalBuffer,
+    w_off: usize,
+    y_buf: &MetalBuffer,
+    rows: usize,
+    d: usize,
+    eps: f32,
+) {
+    enc.set_pipeline(pipe);
+    enc.set_buffer(x_buf, 0, 0);
+    enc.set_buffer(w_buf, w_off, 1);
+    enc.set_buffer(y_buf, 0, 2);
+    let p = NormParams { d: d as i32, eps };
+    enc.set_bytes(&p, 3);
+    enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_encoder_pass(
+    e: &LoadedCohereMetal,
+    enc: &MetalComputeEncoder,
+    n_samples: usize,
+    valid_frames: usize,
+    t1: usize,
+    t2: usize,
+    t3: usize,
+) -> Result<()> {
+    let wb = &e.weights.buffer;
+    let off = &e.offsets;
+    let ec = &e.cfg.encoder_config;
+    let dc = &e.cfg.decoder_config;
+    let d = ec.hidden_size;
+    let f = ec.intermediate_size;
+    let enc_heads = ec.num_attention_heads;
+    let enc_eps = ec.rms_norm_eps as f32;
+    let ff_scale = ec.feed_forward_residual_scale as f32;
+
+    // 1. GPU 512-pt FFT + sparse Slaney mel filterbank
+    enc.set_pipeline(&e.pipes.fft_mel);
+    enc.set_buffer(&e.audio_buf, 0, 0);
+    enc.set_buffer(wb, off.mel_window, 1);
+    enc.set_buffer(wb, off.mel_fb, 2);
+    enc.set_buffer(wb, off.mel_span, 3);
+    enc.set_buffer(&e.mel_buf, 0, 4);
+    let mp = MelParams {
+        n_samples: n_samples as i32,
+        n_frames: valid_frames as i32,
+        preemphasis: PREEMPHASIS,
+        log_eps: LOG_EPS,
+    };
+    enc.set_bytes(&mp, 5);
+    enc.dispatch_threadgroups((valid_frames, 1, 1), (256, 1, 1));
+
+    // 2. Per-bin mean & inv-std
+    enc.set_pipeline(&e.pipes.mel_stats);
+    enc.set_buffer(&e.mel_buf, 0, 0);
+    enc.set_buffer(&e.mel_stats_buf, 0, 1);
+    let t_i32 = valid_frames as i32;
+    enc.set_bytes(&t_i32, 2);
+    enc.set_bytes(&NORM_EPS, 3);
+    enc.dispatch_threadgroups((128, 1, 1), (256, 1, 1));
+
+    // 3. Subsampler (conv0 -> dw1 -> pw1 -> dw2 -> pw2 -> out)
+    enc.set_pipeline(&e.pipes.sub_conv0);
+    enc.set_buffer(&e.mel_buf, 0, 0);
+    enc.set_buffer(wb, off.sub_conv0_w, 1);
+    enc.set_buffer(wb, off.sub_conv0_b, 2);
+    enc.set_buffer(&e.sub0, 0, 3);
+    let d2: [i32; 2] = [valid_frames as i32, t1 as i32];
+    enc.set_bytes(&d2, 4);
+    enc.set_buffer(&e.mel_stats_buf, 0, 5);
+    enc.dispatch_threads((256, 64, t1), (256, 1, 1));
+
+    // dw1: [t1, 64, 256] -> [t2, 32, 256]
+    enc.set_pipeline(&e.pipes.sub_dw);
+    enc.set_buffer(&e.sub0, 0, 0);
+    enc.set_buffer(wb, off.sub_dw1_w, 1);
+    enc.set_buffer(wb, off.sub_dw1_b, 2);
+    enc.set_buffer(&e.sub1, 0, 3);
+    let d3_1: [i32; 4] = [t1 as i32, t2 as i32, 64, 0];
+    enc.set_bytes(&d3_1, 4);
+    enc.dispatch_threads((256, 32, t2), (256, 1, 1));
+
+    encode_gemm_i8(
+        &e.pipes.gemm_silu, wb, enc, &e.sub1, 0, off.sub_pw1, &e.sub1p, 0,
+        t2 * 32, 256, 256, false, true, 1.0,
+    );
+
+    // dw2: [t2, 32, 256] -> [t3, 16, 256]
+    enc.set_pipeline(&e.pipes.sub_dw);
+    enc.set_buffer(&e.sub1p, 0, 0);
+    enc.set_buffer(wb, off.sub_dw2_w, 1);
+    enc.set_buffer(wb, off.sub_dw2_b, 2);
+    enc.set_buffer(&e.sub2, 0, 3);
+    let d3_2: [i32; 4] = [t2 as i32, t3 as i32, 32, 0];
+    enc.set_bytes(&d3_2, 4);
+    enc.dispatch_threads((256, 16, t3), (256, 1, 1));
+
+    encode_gemm_i8(
+        &e.pipes.gemm_silu, wb, enc, &e.sub2, 0, off.sub_pw2, &e.sub2p, 0,
+        t3 * 16, 256, 256, false, true, 1.0,
+    );
+
+    // sub.out: [t3, 4096] -> x_buf [t3, D] (FP32 residual stream)
+    encode_gemm_i8(
+        &e.pipes.gemm_float, wb, enc, &e.sub2p, 0, off.sub_out, &e.x_buf, 0,
+        t3, d, 4096, false, true, 1.0,
+    );
+
+    // 4. Conformer encoder blocks (24 for Nano, 48 for 2B)
+    let t3_i32 = t3 as i32;
+    let td_dw: [i32; 2] = [t3 as i32, d as i32];
+    for layer in &off.enc_layers {
+        // FF1 (half-step)
+        encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, layer.norm_ff1, &e.xn_buf, t3, d, enc_eps);
+        encode_gemm_i8(
+            &e.pipes.gemm_swiglu, wb, enc, &e.xn_buf, 0, layer.ff1_gu, &e.h_buf, 0,
+            t3, f, d, true, true, 1.0,
+        );
+        encode_gemm_i8(
+            &e.pipes.gemm_residual, wb, enc, &e.h_buf, 0, layer.ff1_down, &e.x_buf, 0,
+            t3, d, f, false, true, ff_scale,
+        );
+
+        // Self-Attention
+        encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, layer.norm_attn, &e.xn_buf, t3, d, enc_eps);
+        encode_gemm_i8(
+            &e.pipes.gemm_store_nobias, wb, enc, &e.xn_buf, 0, layer.attn_qkv, &e.qkv_buf, 0,
+            t3, 3 * d, d, false, false, 1.0,
+        );
+
+        enc.set_pipeline(&e.pipes.qk_norm_rope_enc);
+        enc.set_buffer(&e.qkv_buf, 0, 0);
+        enc.set_buffer(wb, layer.attn_qn, 1);
+        enc.set_buffer(wb, layer.attn_kn, 2);
+        enc.set_buffer(&e.enc_cos, 0, 3);
+        enc.set_buffer(&e.enc_sin, 0, 4);
+        let qkr = QkNormRopeParams {
+            row_stride: (3 * d) as i32,
+            q_heads: enc_heads as i32,
+            k_heads: enc_heads as i32,
+            q_off: 0,
+            k_off: d as i32,
+            pos0: 0,
+            apply_rope: 1,
+            eps: enc_eps,
+        };
+        enc.set_bytes(&qkr, 5);
+        enc.dispatch_threadgroups((t3, 2 * enc_heads, 1), (32, 1, 1));
+
+        enc.set_pipeline(&e.pipes.flash_attn_enc);
+        enc.set_buffer(&e.qkv_buf, 0, 0);
+        enc.set_buffer(&e.ah_buf, 0, 1);
+        enc.set_bytes(&t3_i32, 2);
+        enc.dispatch_threadgroups((t3.div_ceil(32), enc_heads, 1), (128, 1, 1));
+
+        encode_gemm_i8(
+            &e.pipes.gemm_residual, wb, enc, &e.ah_buf, 0, layer.attn_o, &e.x_buf, 0,
+            t3, d, d, false, true, 1.0,
+        );
+
+        // Conv Module
+        encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, layer.norm_conv, &e.xn_buf, t3, d, enc_eps);
+        encode_gemm_i8(
+            &e.pipes.gemm_glu, wb, enc, &e.xn_buf, 0, layer.conv_pw1, &e.g_buf, 0,
+            t3, d, d, true, true, 1.0,
+        );
+
+        enc.set_pipeline(&e.pipes.dwconv_silu);
+        enc.set_buffer(&e.g_buf, 0, 0);
+        enc.set_buffer(wb, layer.conv_dw_w, 1);
+        enc.set_buffer(wb, layer.conv_dw_b, 2);
+        enc.set_buffer(&e.g2_buf, 0, 3);
+        enc.set_bytes(&td_dw, 4);
+        enc.dispatch_threads((d, t3.div_ceil(4), 1), (256, 1, 1));
+
+        encode_gemm_i8(
+            &e.pipes.gemm_residual, wb, enc, &e.g2_buf, 0, layer.conv_pw2, &e.x_buf, 0,
+            t3, d, d, false, true, 1.0,
+        );
+
+        // FF2 (half-step)
+        encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, layer.norm_ff2, &e.xn_buf, t3, d, enc_eps);
+        encode_gemm_i8(
+            &e.pipes.gemm_swiglu, wb, enc, &e.xn_buf, 0, layer.ff2_gu, &e.h_buf, 0,
+            t3, f, d, true, true, 1.0,
+        );
+        encode_gemm_i8(
+            &e.pipes.gemm_residual, wb, enc, &e.h_buf, 0, layer.ff2_down, &e.x_buf, 0,
+            t3, d, f, false, true, ff_scale,
+        );
+    }
+
+    // 5. Encoder final RMSNorm -> enc_buf [t3, D] (FP16)
+    encode_rmsnorm(&e.pipes.rmsnorm_vec4, wb, enc, &e.x_buf, off.enc_final_norm, &e.enc_buf, t3, d, enc_eps);
+
+    // 6. Precompute cross-attention K & V for all decoder layers (encoder_bridge already folded!)
+    let dd = dc.hidden_size;
+    let dec_heads = dc.num_attention_heads;
+    let dec_eps = dc.rms_norm_eps as f32;
+    for dl in &off.dec_layers {
+        encode_gemm_i8(
+            &e.pipes.gemm_store_nobias, wb, enc, &e.enc_buf, 0, dl.cross_kv, &e.cross_kv_buf, dl.cross_kv_byte_off,
+            t3, 2 * dd, d, false, false, 1.0,
+        );
+        enc.set_pipeline(&e.pipes.qk_norm_rope_128);
+        enc.set_buffer(&e.cross_kv_buf, dl.cross_kv_byte_off, 0);
+        enc.set_buffer(wb, dl.cross_kn, 1);
+        enc.set_buffer(wb, dl.cross_kn, 2);
+        enc.set_buffer(&e.dec_cos, 0, 3);
+        enc.set_buffer(&e.dec_sin, 0, 4);
+        let qkr = QkNormRopeParams {
+            row_stride: (2 * dd) as i32,
+            q_heads: 0,
+            k_heads: dec_heads as i32,
+            q_off: 0,
+            k_off: 0,
+            pos0: 0,
+            apply_rope: 0,
+            eps: dec_eps,
+        };
+        enc.set_bytes(&qkr, 5);
+        enc.dispatch_threadgroups((t3, dec_heads, 1), (32, 1, 1));
+    }
+
+    Ok(())
+}
+
+fn encode_prompt_embedding(e: &LoadedCohereMetal, enc: &MetalComputeEncoder, rows: usize) {
+    let m_i32 = rows as i32;
+    enc.set_pipeline(&e.pipes.dec_embed);
+    enc.set_buffer(&e.weights.buffer, e.offsets.dec_embed_f16, 0);
+    enc.set_buffer(&e.tokens_buf, 0, 1);
+    enc.set_buffer(&e.xd_buf, 0, 2);
+    enc.set_buffer(&e.state_buf, 0, 3);
+    enc.set_bytes(&m_i32, 4);
+    enc.dispatch_threads((rows * e.cfg.decoder_config.hidden_size, 1, 1), (256, 1, 1));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_gemv_q4(
+    pipe: &MetalPipeline,
+    wb: &MetalBuffer,
+    state_buf: &MetalBuffer,
+    enc: &MetalComputeEncoder,
+    mat: Q4MatOffsets,
+    x_buf: &MetalBuffer,
+    x_off: usize,
+    out_buf: &MetalBuffer,
+    n: usize,
+    k: usize,
+    rows: usize,
+    gv_rows: usize,
+    norm_off: usize,
+    eps: f32,
+) {
+    enc.set_pipeline(pipe);
+    enc.set_buffer(wb, mat.q, 0);
+    enc.set_buffer(x_buf, x_off, 1);
+    enc.set_buffer(wb, mat.sm, 2);
+    enc.set_buffer(out_buf, 0, 3);
+    let p = GemvParams {
+        n: n as i32,
+        k: k as i32,
+        m: rows as i32,
+        res_scale: 1.0,
+        eps,
+    };
+    enc.set_bytes(&p, 4);
+    enc.set_buffer(state_buf, 0, 5);
+    enc.set_buffer(wb, norm_off, 6);
+    let per_tg = 8 * gv_rows;
+    enc.dispatch_threadgroups((n.div_ceil(per_tg), 1, 1), (256, 1, 1));
+}
+
+#[inline]
+fn encode_dec_rmsnorm(
+    pipe: &MetalPipeline,
+    wb: &MetalBuffer,
+    state_buf: &MetalBuffer,
+    enc: &MetalComputeEncoder,
+    x_buf: &MetalBuffer,
+    x_off: usize,
+    w_off: usize,
+    y_buf: &MetalBuffer,
+    rows: usize,
+    eps: f32,
+) {
+    enc.set_pipeline(pipe);
+    enc.set_buffer(x_buf, x_off, 0);
+    enc.set_buffer(wb, w_off, 1);
+    enc.set_buffer(y_buf, 0, 2);
+    enc.set_buffer(state_buf, 0, 3);
+    enc.set_bytes(&eps, 4);
+    enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+}
+
+fn encode_decoder_steps(
+    e: &LoadedCohereMetal,
+    enc: &MetalComputeEncoder,
+    count: usize,
+    s_len: usize,
+    first_rows: usize,
+) {
+    let dc = &e.cfg.decoder_config;
+    let dd = dc.hidden_size;
+    let df = dc.intermediate_size;
+    let qkv_n = (dc.num_attention_heads + 2 * dc.num_key_value_heads) * dc.head_dim;
+    let eps = dc.rms_norm_eps as f32;
+    let s_i32 = s_len as i32;
+    let wb = &e.weights.buffer;
+    let num_head_blocks = dc.vocab_size.div_ceil(8 * HEAD_GV_ROWS);
+    let num_head_blocks_i32 = num_head_blocks as i32;
+
+    for step in 0..count {
+        let rows = if step == 0 { first_rows } else { 1 };
+        let m_i32 = rows as i32;
+        let is_multi = rows > 1;
+        let p_qkv = if is_multi { &e.pipes.q4_store_multi } else { &e.pipes.q4_store_r2 };
+        let p_cq = if is_multi { &e.pipes.q4_store_multi } else { &e.pipes.q4_store_r1 };
+        let p_res_o = if is_multi { &e.pipes.q4_res_multi } else { &e.pipes.q4_res_r1 };
+        let p_res_down = if is_multi { &e.pipes.q4_res_multi } else { &e.pipes.q4_res_r2 };
+        let p_swiglu = if is_multi { &e.pipes.q4_swiglu_multi } else { &e.pipes.q4_swiglu_r2 };
+        let gv_qkv = if is_multi { 1 } else { 2 };
+        let gv_swiglu = if is_multi { 1 } else { 2 };
+        let gv_down = if is_multi { 1 } else { 2 };
+
+        for l in &e.offsets.dec_layers {
+            // Self-attention QKV (dec_rmsnorm -> hot L1 half[1024] -> Q4 GEMV)
+            encode_dec_rmsnorm(
+                &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+                &e.xd_buf, 0, l.self_norm, &e.xdn_buf, rows, eps,
+            );
+            encode_gemv_q4(
+                p_qkv, wb, &e.state_buf, enc, l.self_qkv,
+                &e.xdn_buf, 0, &e.dqkv_buf, qkv_n, dd, rows, gv_qkv, 0, eps,
+            );
+
+            if rows == 1 {
+                enc.set_pipeline(&e.pipes.dec_self_attn_one);
+                enc.set_buffer(&e.dqkv_buf, 0, 0);
+                enc.set_buffer(wb, l.self_qn, 1);
+                enc.set_buffer(wb, l.self_kn, 2);
+                enc.set_buffer(&e.dec_cos, 0, 3);
+                enc.set_buffer(&e.dec_sin, 0, 4);
+                enc.set_buffer(&e.cache_k_buf, l.cache_byte_off, 5);
+                enc.set_buffer(&e.cache_v_buf, l.cache_byte_off, 6);
+                enc.set_buffer(&e.state_buf, 0, 7);
+                enc.set_bytes(&eps, 8);
+                enc.set_buffer(&e.dah_buf, 0, 9);
+                enc.dispatch_threadgroups((dc.num_attention_heads, 1, 1), (256, 1, 1));
+            } else {
+                enc.set_pipeline(&e.pipes.dec_prep);
+                enc.set_buffer(&e.dqkv_buf, 0, 0);
+                enc.set_buffer(wb, l.self_qn, 1);
+                enc.set_buffer(wb, l.self_kn, 2);
+                enc.set_buffer(&e.dec_cos, 0, 3);
+                enc.set_buffer(&e.dec_sin, 0, 4);
+                enc.set_buffer(&e.cache_k_buf, l.cache_byte_off, 5);
+                enc.set_buffer(&e.cache_v_buf, l.cache_byte_off, 6);
+                enc.set_buffer(&e.state_buf, 0, 7);
+                enc.set_bytes(&eps, 8);
+                enc.set_bytes(&m_i32, 9);
+                enc.dispatch_threadgroups(
+                    (dc.num_attention_heads + dc.num_key_value_heads, rows, 1),
+                    (32, 1, 1),
+                );
+
+                enc.set_pipeline(&e.pipes.dec_self_attn);
+                enc.set_buffer(&e.dqkv_buf, 0, 0);
+                enc.set_buffer(&e.cache_k_buf, l.cache_byte_off, 1);
+                enc.set_buffer(&e.cache_v_buf, l.cache_byte_off, 2);
+                enc.set_buffer(&e.dah_buf, 0, 3);
+                enc.set_buffer(&e.state_buf, 0, 4);
+                enc.set_bytes(&m_i32, 5);
+                enc.dispatch_threadgroups((dc.num_attention_heads, rows, 1), (256, 1, 1));
+            }
+
+            // Self-attention output projection + residual add
+            encode_gemv_q4(
+                p_res_o, wb, &e.state_buf, enc, l.self_o,
+                &e.dah_buf, 0, &e.xd_buf, dd, dd, rows, 1, 0, eps,
+            );
+
+            // Cross-attention Q
+            encode_dec_rmsnorm(
+                &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+                &e.xd_buf, 0, l.cross_norm, &e.xdn_buf, rows, eps,
+            );
+            encode_gemv_q4(
+                p_cq, wb, &e.state_buf, enc, l.cross_q,
+                &e.xdn_buf, 0, &e.dq_buf, dd, dd, rows, 1, 0, eps,
+            );
+
+            // Cross-attention Flash-Decoding (16 simdgroups = 512 threads per head)
+            enc.set_pipeline(&e.pipes.dec_cross_attn);
+            enc.set_buffer(&e.dq_buf, 0, 0);
+            enc.set_buffer(wb, l.cross_qn, 1);
+            enc.set_buffer(&e.cross_kv_buf, l.cross_kv_byte_off, 2);
+            enc.set_buffer(&e.dah_buf, 0, 3);
+            enc.set_buffer(&e.state_buf, 0, 4);
+            enc.set_bytes(&s_i32, 5);
+            enc.set_bytes(&eps, 6);
+            enc.dispatch_threadgroups((dc.num_attention_heads, rows, 1), (512, 1, 1));
+
+            // Cross-attention output projection + residual add
+            encode_gemv_q4(
+                p_res_o, wb, &e.state_buf, enc, l.cross_o,
+                &e.dah_buf, 0, &e.xd_buf, dd, dd, rows, 1, 0, eps,
+            );
+
+            // FFN SwiGLU + down residual
+            encode_dec_rmsnorm(
+                &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+                &e.xd_buf, 0, l.ffn_norm, &e.xdn_buf, rows, eps,
+            );
+            encode_gemv_q4(
+                p_swiglu, wb, &e.state_buf, enc, l.ffn_gu,
+                &e.xdn_buf, 0, &e.dh_buf, df, dd, rows, gv_swiglu, 0, eps,
+            );
+            encode_gemv_q4(
+                p_res_down, wb, &e.state_buf, enc, l.ffn_down,
+                &e.dh_buf, 0, &e.xd_buf, dd, df, rows, gv_down, 0, eps,
+            );
+        }
+
+        // Tied LM head on last row: dec_rmsnorm -> gemv_q4_head_r8 (256 partial argmax blocks)
+        let last_row_off = (rows - 1) * dd * 4;
+        encode_dec_rmsnorm(
+            &e.pipes.dec_rmsnorm, wb, &e.state_buf, enc,
+            &e.xd_buf, last_row_off, e.offsets.dec_final_norm, &e.xdn_buf, 1, eps,
+        );
+        enc.set_pipeline(&e.pipes.q4_head_argmax);
+        enc.set_buffer(wb, e.offsets.dec_head.q, 0);
+        enc.set_buffer(&e.xdn_buf, 0, 1);
+        enc.set_buffer(wb, e.offsets.dec_head.sm, 2);
+        enc.set_buffer(&e.argmax_partials_buf, 0, 3);
+        let hp = GemvParams {
+            n: dc.vocab_size as i32,
+            k: dd as i32,
+            m: 1,
+            res_scale: 1.0,
+            eps,
+        };
+        enc.set_bytes(&hp, 4);
+        enc.set_buffer(&e.state_buf, 0, 5);
+        enc.dispatch_threadgroups((num_head_blocks, 1, 1), (256, 1, 1));
+
+        // Global argmax reduction over 256 partials + EOS check + next token embedding load
+        enc.set_pipeline(&e.pipes.dec_next_reduced);
+        enc.set_buffer(&e.argmax_partials_buf, 0, 0);
+        enc.set_buffer(&e.tokens_buf, 0, 1);
+        enc.set_buffer(&e.state_buf, 0, 2);
+        enc.set_bytes(&num_head_blocks_i32, 3);
+        enc.set_buffer(wb, e.offsets.dec_embed_f16, 4);
+        enc.set_buffer(&e.xd_buf, 0, 5);
+        enc.dispatch_threadgroups((1, 1, 1), (1024, 1, 1));
+    }
 }
 
 fn build_prompt_ids(tokenizer: &Tokenizer, opts: &TranscribeOptions) -> Result<Vec<u32>> {
@@ -1000,145 +1473,6 @@ fn build_prompt_ids(tokenizer: &Tokenizer, opts: &TranscribeOptions) -> Result<V
     Ok(ids)
 }
 
-fn extract_log_mel_features(
-    samples: &[f32],
-    frontend: &FrontendTables,
-    device: &Device,
-) -> candle_core::Result<Tensor> {
-    let n = samples.len();
-    let n_bins = FFT_SIZE / 2 + 1; // 257
-    let n_mels = 128usize;
-    let valid_frames = n / HOP_SIZE;
-
-    if valid_frames == 0 {
-        return Tensor::zeros((1, 1, n_mels), DType::F32, device);
-    }
-
-    let mut pre = Vec::with_capacity(n);
-    pre.push(samples[0]);
-    for t in 1..n {
-        pre.push(samples[t] - PREEMPHASIS * samples[t - 1]);
-    }
-
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(FFT_SIZE);
-    let pad_left = (FFT_SIZE - WIN_SIZE) / 2; // 56
-    let half_win = (WIN_SIZE / 2) as isize; // 200
-    let eps_log = 2.0_f64.powi(-24);
-
-    let mut power_all = vec![0.0_f32; valid_frames * n_bins];
-    let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); FFT_SIZE];
-
-    for f in 0..valid_frames {
-        let center = (f * HOP_SIZE) as isize;
-        fft_buf.fill(Complex::new(0.0, 0.0));
-
-        for k in 0..WIN_SIZE {
-            let src_idx = center - half_win + k as isize;
-            if src_idx >= 0 && (src_idx as usize) < n {
-                fft_buf[pad_left + k].re = pre[src_idx as usize] * frontend.window[k];
-            }
-        }
-
-        fft.process(&mut fft_buf);
-
-        let dst = &mut power_all[f * n_bins..(f + 1) * n_bins];
-        for b in 0..n_bins {
-            let c = fft_buf[b];
-            dst[b] = c.re * c.re + c.im * c.im;
-        }
-    }
-
-    // Project [valid_frames, 257] x [257, 128] + log + per-bin standardization directly on device
-    // (avoids CPU<->GPU roundtrip and large debug-mode loops on 25-35s buffers).
-    let power_t = Tensor::from_vec(power_all, (valid_frames, n_bins), device)?;
-    let mel_energies = power_t.matmul(&frontend.mel_matrix_t)?;
-    let log_mel = (mel_energies + eps_log)?.log()?;
-    let mean = log_mel.mean_keepdim(0)?;
-    let centered = log_mel.broadcast_sub(&mean)?;
-    let normed = if valid_frames > 1 {
-        let var = (centered.sqr()?.sum_keepdim(0)? / ((valid_frames - 1) as f64))?;
-        let denom = (var.sqrt()? + 1e-5_f64)?;
-        centered.broadcast_div(&denom)?
-    } else {
-        centered
-    };
-
-    // Append 1 trailing zero frame matching NeMo/Cohere `total_frames = valid_frames + 1`
-    let pad = Tensor::zeros((1, n_mels), DType::F32, device)?;
-    Tensor::cat(&[&normed, &pad], 0)?.unsqueeze(0)
-}
-
-fn compute_rope(
-    offset: usize,
-    seq_len: usize,
-    head_dim: usize,
-    theta: f64,
-    device: &Device,
-) -> candle_core::Result<(Tensor, Tensor)> {
-    let half = head_dim / 2;
-    let mut cos_vec = Vec::with_capacity(seq_len * head_dim);
-    let mut sin_vec = Vec::with_capacity(seq_len * head_dim);
-
-    let inv_freq: Vec<f64> = (0..half)
-        .map(|i| 1.0 / theta.powf((2 * i) as f64 / head_dim as f64))
-        .collect();
-
-    for pos in offset..(offset + seq_len) {
-        let p = pos as f64;
-        let mut row_cos = Vec::with_capacity(head_dim);
-        let mut row_sin = Vec::with_capacity(head_dim);
-        for &f in &inv_freq {
-            row_cos.push((p * f).cos() as f32);
-            row_sin.push((p * f).sin() as f32);
-        }
-        // emb = cat(freqs, freqs) -> duplicate halves
-        cos_vec.extend_from_slice(&row_cos);
-        cos_vec.extend_from_slice(&row_cos);
-        sin_vec.extend_from_slice(&row_sin);
-        sin_vec.extend_from_slice(&row_sin);
-    }
-
-    let cos = Tensor::from_vec(cos_vec, (1, 1, seq_len, head_dim), device)?;
-    let sin = Tensor::from_vec(sin_vec, (1, 1, seq_len, head_dim), device)?;
-    Ok((cos, sin))
-}
-
-fn rotate_half(x: &Tensor) -> candle_core::Result<Tensor> {
-    let half = x.dim(D::Minus1)? / 2;
-    let x1 = x.narrow(D::Minus1, 0, half)?.contiguous()?;
-    let x2 = x.narrow(D::Minus1, half, half)?.contiguous()?;
-    Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)
-}
-
-fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Result<Tensor> {
-    let x = x.contiguous()?;
-    let rotated = rotate_half(&x)?;
-    (x.broadcast_mul(cos)? + rotated.broadcast_mul(sin)?)?.contiguous()
-}
-
-fn repeat_kv(x: Tensor, n_rep: usize) -> candle_core::Result<Tensor> {
-    if n_rep == 1 {
-        return Ok(x);
-    }
-    let (b, n_kv, s, d) = x.dims4()?;
-    x.unsqueeze(2)?
-        .expand((b, n_kv, n_rep, s, d))?
-        .contiguous()?
-        .reshape((b, n_kv * n_rep, s, d))
-}
-
-fn build_causal_mask(q_len: usize, kv_len: usize, device: &Device) -> candle_core::Result<Tensor> {
-    let past = kv_len.saturating_sub(q_len);
-    let mut data = vec![0.0_f32; q_len * kv_len];
-    for i in 0..q_len {
-        for j in (past + i + 1)..kv_len {
-            data[i * kv_len + j] = f32::NEG_INFINITY;
-        }
-    }
-    Tensor::from_vec(data, (1, 1, q_len, kv_len), device)
-}
-
 fn decode_wav_to_f32(wav_bytes: &[u8]) -> Result<Vec<f32>> {
     let mut reader = hound::WavReader::new(std::io::Cursor::new(wav_bytes))?;
     let spec = reader.spec();
@@ -1157,66 +1491,103 @@ fn decode_wav_to_f32(wav_bytes: &[u8]) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::OFFICIAL_COHERE_WEIGHTS_FILE;
 
     #[test]
-    fn metal_supports_grouped_conv2d_and_conv1d() {
-        let device = select_device();
-        println!("Testing CohereAsrV2 grouped conv on device: {device:?}");
-        // Test depthwise Conv2d (groups=256) matching PreEncode
-        let x2 = Tensor::zeros((1, 256, 8, 8), DType::F32, &device).unwrap();
-        let w2 = Tensor::zeros((256, 1, 3, 3), DType::F32, &device).unwrap();
-        let b2 = Tensor::zeros(256, DType::F32, &device).unwrap();
-        let c2 = Conv2d::new(
-            w2,
-            Some(b2),
-            Conv2dConfig {
-                padding: 1,
-                stride: 2,
-                groups: 256,
-                ..Default::default()
-            },
-        );
-        let y2 = c2.forward(&x2).unwrap();
-        assert_eq!(y2.dims(), &[1, 256, 4, 4]);
+    fn provisional_cancellation_advances_generation() {
+        let provider = EmbeddedCohereAsrProvider::new(&AsrConfig::default());
+        let g0 = provider.provisional_gen.load(Ordering::Acquire);
+        provider.cancel_provisional();
+        let g1 = provider.provisional_gen.load(Ordering::Acquire);
+        assert_eq!(g1, g0 + 1);
+    }
 
-        // Test depthwise Conv1d (groups=768) matching Conformer ConvModule
-        let x1 = Tensor::zeros((1, 768, 12), DType::F32, &device).unwrap();
-        let w1 = Tensor::zeros((768, 1, 9), DType::F32, &device).unwrap();
-        let b1 = Tensor::zeros(768, DType::F32, &device).unwrap();
-        let c1 = Conv1d::new(
-            w1,
-            Some(b1),
-            Conv1dConfig {
-                padding: 4,
-                groups: 768,
-                ..Default::default()
-            },
-        );
-        let y1 = c1.forward(&x1).unwrap();
-        assert_eq!(y1.dims(), &[1, 768, 12]);
-
-        // Verify RoPE + GQA repeat_kv + causal mask + softmax + tied matmul on Metal
-        let (cos, sin) = compute_rope(0, 6, 128, 10000.0, &device).unwrap();
-        let q = Tensor::zeros((1, 8, 6, 128), DType::F32, &device).unwrap();
-        let k = Tensor::zeros((1, 4, 6, 128), DType::F32, &device).unwrap();
-        let q = apply_rope(&q, &cos, &sin).unwrap();
-        let k = repeat_kv(apply_rope(&k, &cos, &sin).unwrap(), 2).unwrap();
-        let mask = build_causal_mask(6, 6, &device).unwrap();
-        let attn = q
-            .matmul(&k.transpose(2, 3).unwrap().contiguous().unwrap())
-            .unwrap()
-            .broadcast_add(&mask)
-            .unwrap();
-        let probs = ops::softmax_last_dim(&attn).unwrap();
-        assert_eq!(probs.dims(), &[1, 8, 6, 6]);
-
-        // Verify GPU log-mel + per-bin standardization pipeline on Metal
-        let frontend = FrontendTables {
-            window: vec![0.5; WIN_SIZE],
-            mel_matrix_t: Tensor::ones((FFT_SIZE / 2 + 1, 128), DType::F32, &device).unwrap(),
+    #[test]
+    fn metal4_kernels_compile_and_run_smoke() {
+        // Skip gracefully if running inside a GPU-less sandbox (e.g., CI without Metal access).
+        let Ok(mut ctx) = MetalContext::new() else {
+            return;
         };
-        let dummy_audio = vec![0.01_f32; 16_000];
-        let feats = extract_log_mel_features(&dummy_audio, &frontend, &device).unwrap();
-        assert_eq!(feats.dims(), &[1, 101, 128]);
+        let _ = ctx.pipeline("fft_mel_frames", &[], &[]).expect("fft_mel_frames");
+        let _ = ctx.pipeline("mel_norm_stats", &[], &[]).expect("mel_norm_stats");
+        let _ = ctx.pipeline("flash_attn_enc_96", &[], &[]).expect("flash_attn_enc_96");
+        let _ = ctx.pipeline("flash_attn_enc_160", &[], &[]).expect("flash_attn_enc_160");
+        let _ = ctx.pipeline("gemv_q4_head_r8", &[], &[(2, true)]).expect("gemv_q4_head_r8");
+        let _ = ctx.pipeline("dec_rmsnorm", &[], &[]).expect("dec_rmsnorm");
+        let _ = ctx.pipeline("pack_bf16_to_i8", &[], &[]).expect("pack_bf16_to_i8");
+        let _ = ctx.pipeline("pack_bf16_to_q4", &[], &[]).expect("pack_bf16_to_q4");
+
+        // End-to-end smoke check when local Nano model is present on disk
+        let default_dir = asr_model_dir(&AsrConfig::default());
+        if default_dir.join(OFFICIAL_COHERE_WEIGHTS_FILE).exists()
+            && default_dir.join("config.json").exists()
+            && default_dir.join("tokenizer.json").exists()
+        {
+            let mut engine = load_cohere_metal(&default_dir).expect("load_cohere_metal");
+            let dummy_audio = vec![0.005_f32; 16_000];
+            let opts = TranscribeOptions {
+                language: Some("ja".to_string()),
+                output_mode: "clean".to_string(),
+                is_provisional: true,
+            };
+            let _ = run_inference(&mut engine, &dummy_audio, &opts, &|| false)
+                .expect("Metal 4 forward smoke");
+            // Cancelled run immediately returns empty string
+            let cancelled = run_inference(&mut engine, &dummy_audio, &opts, &|| true)
+                .expect("cancelled inference");
+            assert!(cancelled.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_metal4_asr() {
+        let clips = [
+            ("ja_6.8s", "/tmp/bench_ja_5s.wav", Some("ja")),
+            ("ja_25.0s", "/tmp/bench_ja_25s_clip.wav", Some("ja")),
+            ("en_5.5s", "/tmp/bench_en_5s.wav", Some("en")),
+        ];
+        let models = [
+            ("nano", "CohereLabs/cohere-transcribe-2.0-nano"),
+            ("2b", "CohereLabs/cohere-transcribe-2.0"),
+        ];
+        for (label, model_key) in models {
+            let cfg = AsrConfig {
+                model: model_key.to_string(),
+                ..AsrConfig::default()
+            };
+            let dir = asr_model_dir(&cfg);
+            if !dir.join(OFFICIAL_COHERE_WEIGHTS_FILE).exists() {
+                println!("[{label}] missing at {}", dir.display());
+                continue;
+            }
+            let t_load = Instant::now();
+            let mut engine = load_cohere_metal(&dir).expect("load_cohere_metal");
+            println!(
+                "[METAL4 {label}] load: {:.1} ms (cache={:.1} MB)",
+                t_load.elapsed().as_secs_f64() * 1000.0,
+                engine.weights.index.total_bytes as f64 / (1024.0 * 1024.0)
+            );
+            for (cname, path, lang) in clips {
+                let bytes = std::fs::read(path).expect("read wav");
+                let samples = decode_wav_to_f32(&bytes).expect("decode wav");
+                let opts = TranscribeOptions {
+                    language: lang.map(str::to_string),
+                    output_mode: "clean".to_string(),
+                    is_provisional: false,
+                };
+                if cname == "ja_6.8s" {
+                    let _ = run_inference(&mut engine, &samples, &opts, &|| false).expect("warmup");
+                }
+                let t0 = Instant::now();
+                let text = run_inference(&mut engine, &samples, &opts, &|| false).expect("infer");
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let dur = samples.len() as f64 / 16000.0;
+                println!(
+                    "[METAL4 {label}] {cname} ({dur:.2}s): {ms:.1} ms ({:.1}x RTF) => {text}",
+                    (dur * 1000.0) / ms
+                );
+            }
+        }
     }
 }

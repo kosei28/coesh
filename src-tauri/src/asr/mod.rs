@@ -1,5 +1,7 @@
 pub mod embedded_cohere;
+pub mod metal_runtime;
 pub mod openai_compat;
+pub mod weight_pack;
 
 use crate::audio::encode_wav_16k_mono;
 use crate::config::AsrConfig;
@@ -36,10 +38,14 @@ pub trait AsrProvider: Send + Sync {
 
     async fn health_check(&self) -> ProviderHealth;
 
-    /// Optional warmup hook (e.g. preload embedded ONNX graphs into memory).
+    /// Optional warmup hook (e.g. preload embedded Metal graphs into memory).
     async fn preload(&self) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Cooperatively abort any in-flight provisional live-preview transcription so a
+    /// checkpoint commit or push-to-talk release never waits behind stale preview work.
+    fn cancel_provisional(&self) {}
 
     async fn transcribe(
         &self,
@@ -61,7 +67,10 @@ pub trait AsrProvider: Send + Sync {
 /// Factory that instantiates the configured ASR provider.
 pub fn build_asr_provider(cfg: &AsrConfig) -> Arc<dyn AsrProvider> {
     match cfg.provider.as_str() {
-        "embedded_cohere_nano" | "cohere_transcribe_2_nano" => {
+        "embedded_cohere_nano"
+        | "cohere_transcribe_2_nano"
+        | "embedded_cohere"
+        | "cohere_transcribe_2" => {
             Arc::new(embedded_cohere::EmbeddedCohereAsrProvider::new(cfg))
         }
         "openai_compatible" => Arc::new(openai_compat::OpenAiCompatAsrProvider::new(cfg)),

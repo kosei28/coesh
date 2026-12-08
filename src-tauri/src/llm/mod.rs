@@ -24,6 +24,10 @@ pub struct EditRequest {
     pub reasoning: bool,
     /// Soft/hard upper bound on internal thinking tokens when `reasoning == true` (`0` = unlimited).
     pub reasoning_budget_tokens: u32,
+    /// Optional reference-only text immediately preceding the cursor/selection in the input field.
+    pub context_before: Option<String>,
+    /// Optional reference-only text immediately following the cursor/selection in the input field.
+    pub context_after: Option<String>,
     /// Previous edit turns while the current floating HUD session has remained open.
     pub history: Vec<EditTurn>,
     /// Cooperative cancellation flag checked per token/chunk so Esc or shortcut interruption aborts immediately.
@@ -77,10 +81,44 @@ pub fn build_llm_provider(cfg: &LlmConfig) -> Arc<dyn LlmProvider> {
     }
 }
 
-pub fn build_edit_user_prompt(selected_text: &str, instruction: &str) -> String {
-    format!(
-        "<selected_text>\n{selected_text}\n</selected_text>\n\n<instruction>\n{instruction}\n</instruction>\n\nOutput ONLY the edited replacement text:"
-    )
+pub fn build_edit_user_prompt(
+    selected_text: &str,
+    instruction: &str,
+    context_before: Option<&str>,
+    context_after: Option<&str>,
+) -> String {
+    let before = context_before.filter(|s| !s.trim().is_empty());
+    let after = context_after.filter(|s| !s.trim().is_empty());
+
+    if before.is_none() && after.is_none() {
+        return format!(
+            "<selected_text>\n{selected_text}\n</selected_text>\n\n<instruction>\n{instruction}\n</instruction>\n\nOutput ONLY the edited replacement text:"
+        );
+    }
+
+    let mut prompt = String::with_capacity(selected_text.len() + instruction.len() + 512);
+    prompt.push_str(
+        "<surrounding_context note=\"reference only — match terminology, tone, and continuity, but NEVER repeat or include any of this surrounding text in your output\">\n",
+    );
+    if let Some(b) = before {
+        prompt.push_str("<before>\n");
+        prompt.push_str(b);
+        prompt.push_str("\n</before>\n");
+    }
+    if let Some(a) = after {
+        prompt.push_str("<after>\n");
+        prompt.push_str(a);
+        prompt.push_str("\n</after>\n");
+    }
+    prompt.push_str("</surrounding_context>\n\n");
+    prompt.push_str("<selected_text>\n");
+    prompt.push_str(selected_text);
+    prompt.push_str("\n</selected_text>\n\n<instruction>\n");
+    prompt.push_str(instruction);
+    prompt.push_str(
+        "\n</instruction>\n\nOutput ONLY the replacement text for <selected_text> (do NOT include text from <surrounding_context>):",
+    );
+    prompt
 }
 
 pub fn build_followup_user_prompt(instruction: &str) -> String {

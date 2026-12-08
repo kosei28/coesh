@@ -404,6 +404,10 @@ pub struct LlmConfig {
     /// punctuation and obvious ASR mis-conversions while preserving spoken style & original wording.
     #[serde(default = "default_true")]
     pub polish_dictation: bool,
+    /// Read surrounding text before/after the cursor or selection in the active input field
+    /// (via macOS Accessibility, excluding password fields) as reference-only context for the LLM.
+    #[serde(default = "default_true")]
+    pub use_surrounding_context: bool,
     /// System prompt used when editing selected text with voice instructions.
     pub edit_system_prompt: String,
     /// System prompt used when `polish_dictation` is enabled.
@@ -448,6 +452,7 @@ impl Default for LlmConfig {
             polish_reasoning: false,
             reasoning_budget_tokens: default_reasoning_budget_tokens(),
             polish_dictation: true,
+            use_surrounding_context: true,
             edit_system_prompt: concat!(
                 "You are a precise inline text editor inside a macOS dictation app.\n",
                 "The user selected some text and spoke an editing instruction — apply the instruction thoroughly and accurately.\n",
@@ -577,6 +582,7 @@ mod tests {
         assert!(cfg.open_settings_on_startup);
         assert!(cfg.llm.edit_reasoning);
         assert!(!cfg.llm.polish_reasoning);
+        assert!(cfg.llm.use_surrounding_context);
         assert_eq!(cfg.llm.reasoning_budget_tokens, 256);
 
         // Legacy config.json with single `reasoning` field cleanly uses the new separate defaults.

@@ -29,17 +29,32 @@ import {
 import { Switch as UiSwitch, SwitchThumb } from "@ui-sdk/solid/switch";
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/solid/tabs";
 import { Textarea } from "@ui-sdk/solid/textarea";
-import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import {
+  createMemo,
+  createProjection,
+  createSignal,
+  createStore,
+  For,
+  onSettled,
+  reconcile,
+  Show,
+} from "solid-js";
 import { css } from "../../styled-system/css";
 import {
+  activateModel,
+  cancelModelDownload,
   cancelShortcutCapture,
   checkMacosPermissions,
+  deleteModel,
+  downloadModel,
   fetchConfig,
   fetchDefaultConfig,
   fetchSetupState,
   fetchSystemStatus,
+  notifySettingsWindowReady,
   openConfigFile,
   openMacosPermissionSettings,
+  openModelsDir,
   saveConfig,
   startModelDownload,
   startShortcutCapture,
@@ -50,14 +65,13 @@ import {
 import {
   INITIAL_SETUP_STATE,
   type AppConfig,
-  type ModelDownloadItem,
+  type ModelCatalogItem,
   type ModifierKey,
   type PermissionStatus,
   type SettingsTabId,
   type SetupState,
   type ShortcutConfig,
   type ShortcutTarget,
-  type SystemStatus,
 } from "../types/hud.ts";
 
 const DEFAULT_PTT_SHORTCUT: ShortcutConfig = {
@@ -261,33 +275,14 @@ function formatBytes(bytes: number): string {
   return `${Math.round(bytes / 1024)} KB`;
 }
 
-function modelStatusLabel(item: ModelDownloadItem): string {
-  switch (item.status) {
-    case "ready":
-      return "準備完了";
-    case "downloading": {
-      const pct =
-        item.totalBytes > 0
-          ? Math.min(
-              100,
-              Math.round((item.downloadedBytes / item.totalBytes) * 100),
-            )
-          : 0;
-      const speed =
-        item.speedBps > 0
-          ? ` ・ ${(item.speedBps / (1024 * 1024)).toFixed(1)} MB/s`
-          : "";
-      return `${pct}%  ${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}${speed}`;
-    }
-    case "verifying":
-      return "検証中…";
-    case "error":
-      return "中断";
-    default:
-      return item.downloadedBytes > 0
-        ? `途中まで取得済み (${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)})`
-        : `約 ${formatBytes(item.totalBytes)}`;
-  }
+function modelPercent(item: ModelCatalogItem): number {
+  if (item.status === "ready") return 100;
+  if (item.totalBytes <= 0) return 0;
+  return Math.min(100, Math.round((item.downloadedBytes / item.totalBytes) * 100));
+}
+
+function shortModelSizeTag(specLabel: string): string {
+  return specLabel.split(" · ")[0] ?? specLabel;
 }
 
 /* ---------- Minimal crisp nav icons (15×15) ---------- */
@@ -312,10 +307,8 @@ function NavIcon(props: { id: SettingsTabId }) {
         <line x1="4" y1="17" x2="20" y2="17" />
         <circle cx="15" cy="17" r="2" fill="currentColor" stroke="none" />
       </Show>
-      <Show when={props.id === "voice"}>
-        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
-        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-        <line x1="12" y1="19" x2="12" y2="22" />
+      <Show when={props.id === "ai"}>
+        <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z" />
       </Show>
       <Show when={props.id === "models"}>
         <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
@@ -570,6 +563,20 @@ const primaryButtonClass = css({
   _disabled: { opacity: 0.45, cursor: "not-allowed" },
 });
 
+const dangerButtonClass = css({
+  padding: "6px 11px",
+  borderRadius: "8px",
+  bg: "rgba(248, 113, 113, 0.16)",
+  color: "#FCA5A5",
+  border: "none",
+  fontSize: "12px",
+  fontWeight: "600",
+  cursor: "pointer",
+  transition: "background-color 120ms ease",
+  _hover: { bg: "rgba(248, 113, 113, 0.25)" },
+  _disabled: { opacity: 0.45, cursor: "not-allowed" },
+});
+
 const ghostButtonClass = css({
   padding: "5px 8px",
   borderRadius: "7px",
@@ -600,11 +607,246 @@ const numberStepperBtnClass = css({
   _disabled: { opacity: 0.35, cursor: "not-allowed" },
 });
 
+function ModelRow(props: {
+  item: ModelCatalogItem;
+  showDivider: boolean;
+  isConfirmingDelete: boolean;
+  isBusy: boolean;
+  onActivate: () => void;
+  onDownload: () => void;
+  onCancel: () => void;
+  onRequestDelete: () => void;
+  onCancelDelete: () => void;
+  onConfirmDelete: (isPartial: boolean) => void;
+}) {
+  const isDownloading = () =>
+    props.item.status === "downloading" || props.item.status === "verifying";
+  const hasPartial = () =>
+    props.item.status !== "ready" && props.item.downloadedBytes > 0;
+  const pct = () => modelPercent(props.item);
+
+  const subtitle = () => {
+    const item = props.item;
+    const sizeTag = shortModelSizeTag(item.specLabel);
+    if (item.status === "verifying") return "検証中…";
+    if (item.status === "downloading") {
+      const speed =
+        item.speedBps > 0
+          ? ` · ${(item.speedBps / (1024 * 1024)).toFixed(1)} MB/s`
+          : "";
+      return `${pct()}% · ${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}${speed}`;
+    }
+    if (item.status === "ready") {
+      const loading = item.isActive && item.isLoading ? " · 読み込み中…" : "";
+      return `${sizeTag} · ${formatBytes(item.totalBytes)}${loading}`;
+    }
+    if (item.downloadedBytes > 0) {
+      const label = item.status === "error" ? "中断" : "一時停止";
+      return `${label} · ${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}`;
+    }
+    return `${sizeTag} · 約 ${formatBytes(item.totalBytes)}`;
+  };
+
+  return (
+    <>
+      <Show when={props.showDivider}>
+        <RowDivider />
+      </Show>
+      <div
+        class={css({
+          padding: "12px 16px",
+          display: "flex",
+          flexDirection: "column",
+          gap: "8px",
+        })}
+      >
+        <div
+          class={css({
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+          })}
+        >
+          <div
+            class={css({
+              display: "flex",
+              flexDirection: "column",
+              gap: "2px",
+              minWidth: 0,
+            })}
+          >
+            <span
+              class={css({
+                fontSize: "13px",
+                fontWeight: "500",
+                color: "fg.primary",
+              })}
+            >
+              {props.item.name}
+            </span>
+            <span
+              class={css({
+                fontSize: "11.5px",
+                color: "fg.subtle",
+                fontVariantNumeric: "tabular-nums",
+              })}
+            >
+              {subtitle()}
+            </span>
+          </div>
+
+          <div
+            class={css({
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+              flexShrink: 0,
+            })}
+          >
+            <Show when={isDownloading()}>
+              <Button onClick={props.onCancel} class={tonalButtonClass}>
+                キャンセル
+              </Button>
+            </Show>
+
+            <Show when={props.item.status === "ready" && props.item.isActive}>
+              <span
+                class={css({
+                  padding: "3px 9px",
+                  borderRadius: "pill",
+                  bg: "rgba(74, 116, 201, 0.2)",
+                  color: "#93B4F5",
+                  fontSize: "11px",
+                  fontWeight: "600",
+                  whiteSpace: "nowrap",
+                })}
+              >
+                使用中
+              </span>
+            </Show>
+
+            <Show when={props.item.status === "ready" && !props.item.isActive}>
+              <Show
+                when={props.isConfirmingDelete}
+                fallback={
+                  <>
+                    <Show when={props.item.canDelete}>
+                      <Button
+                        disabled={props.isBusy}
+                        onClick={props.onRequestDelete}
+                        class={ghostButtonClass}
+                      >
+                        削除
+                      </Button>
+                    </Show>
+                    <Button
+                      disabled={props.isBusy}
+                      onClick={props.onActivate}
+                      class={tonalButtonClass}
+                    >
+                      使う
+                    </Button>
+                  </>
+                }
+              >
+                <Button onClick={props.onCancelDelete} class={ghostButtonClass}>
+                  キャンセル
+                </Button>
+                <Button
+                  disabled={props.isBusy}
+                  onClick={() => props.onConfirmDelete(false)}
+                  class={dangerButtonClass}
+                >
+                  削除
+                </Button>
+              </Show>
+            </Show>
+
+            <Show when={!isDownloading() && props.item.status !== "ready"}>
+              <Show when={hasPartial() && props.item.canDelete}>
+                <Button
+                  disabled={props.isBusy}
+                  onClick={() => props.onConfirmDelete(true)}
+                  class={ghostButtonClass}
+                >
+                  破棄
+                </Button>
+              </Show>
+              <Button
+                disabled={props.isBusy}
+                onClick={props.onDownload}
+                class={
+                  props.item.isActive ? primaryButtonClass : tonalButtonClass
+                }
+              >
+                {hasPartial() || props.item.status === "error"
+                  ? "再開"
+                  : "ダウンロード"}
+              </Button>
+            </Show>
+          </div>
+        </div>
+
+        <Show when={isDownloading() || hasPartial()}>
+          <Progress value={pct()} max={100}>
+            <ProgressTrack
+              class={css({
+                width: "100%",
+                height: "3px",
+                borderRadius: "pill",
+                bg: "rgba(255, 255, 255, 0.08)",
+                overflow: "hidden",
+              })}
+            >
+              <ProgressIndicator
+                class={css({
+                  height: "100%",
+                  borderRadius: "pill",
+                  transition: "width 140ms linear",
+                })}
+                style={{
+                  width: `${pct()}%`,
+                  "background-color":
+                    props.item.status === "error"
+                      ? "var(--colors-accent-error)"
+                      : isDownloading()
+                        ? "#4A74C9"
+                        : "rgba(255, 255, 255, 0.25)",
+                }}
+              />
+            </ProgressTrack>
+          </Progress>
+        </Show>
+
+        <Show when={props.item.errorMessage}>
+          <div
+            class={css({
+              padding: "7px 10px",
+              borderRadius: "8px",
+              bg: "accent.errorSoft",
+              color: "accent.error",
+              fontSize: "11.5px",
+              lineHeight: "1.45",
+              wordBreak: "break-word",
+            })}
+          >
+            {props.item.errorMessage}
+          </div>
+        </Show>
+      </div>
+    </>
+  );
+}
+
 export function SettingsWindow() {
   const [activeTab, setActiveTab] = createSignal<SettingsTabId>("general");
   const [config, setConfig] = createSignal<AppConfig | null>(null);
-  const [setup, setSetup] = createSignal<SetupState>(INITIAL_SETUP_STATE);
-  const [status, setStatus] = createSignal<SystemStatus | null>(null);
+  const [setup, setSetup] = createStore<SetupState>(
+    structuredClone(INITIAL_SETUP_STATE),
+  );
+  const applySetupState = (next: SetupState) =>
+    setSetup(reconcile(next, "id"));
   const [permissions, setPermissions] = createSignal<PermissionStatus>({
     accessibility: true,
     input_monitoring: true,
@@ -616,6 +858,10 @@ export function SettingsWindow() {
   const [polishPromptDraft, setPolishPromptDraft] = createSignal("");
   const [capturingTarget, setCapturingTarget] =
     createSignal<ShortcutTarget | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = createSignal<string | null>(
+    null,
+  );
+  const [busyModelId, setBusyModelId] = createSignal<string | null>(null);
 
   let feedbackTimer: number | undefined;
   let userPickedTab = false;
@@ -661,16 +907,77 @@ export function SettingsWindow() {
     let unlistenTab: (() => void) | undefined;
     let unlistenShortcut: (() => void) | undefined;
 
+    // Match native window background to the dark Settings canvas so macOS never flashes white/transparent.
+    document.documentElement.style.backgroundColor = "#161922";
+    document.body.style.backgroundColor = "#161922";
+
+    const waitWindowLoaded =
+      document.readyState === "complete"
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            window.addEventListener("load", () => resolve(), { once: true });
+          });
+
+    const setupSubPromise = subscribeSetupState((next) => {
+      if (active) applySetupState(next);
+    })
+      .then((fn) => {
+        if (active) unlistenSetup = fn;
+        else fn();
+      })
+      .catch((err) => {
+        console.error("Failed to subscribe setup state:", err);
+      });
+
+    const tabSubPromise = subscribeSettingsTab((tab) => {
+      if (active) {
+        setConfirmDeleteId(null);
+        setActiveTab(tab);
+      }
+    })
+      .then((fn) => {
+        if (active) unlistenTab = fn;
+        else fn();
+      })
+      .catch((err) => {
+        console.error("Failed to subscribe settings tab:", err);
+      });
+
+    const shortcutSubPromise = subscribeShortcutCaptured((payload) => {
+      if (!active) return;
+      setCapturingTarget(null);
+      void persistConfig((prev) => {
+        if (payload.target === "push_to_talk") {
+          return { ...prev, shortcut: payload.shortcut };
+        }
+        if (payload.target === "confirm") {
+          return { ...prev, confirm_shortcut: payload.shortcut };
+        }
+        return { ...prev, cancel_shortcut: payload.shortcut };
+      }, "ショートカットを更新しました");
+    })
+      .then((fn) => {
+        if (active) unlistenShortcut = fn;
+        else fn();
+      })
+      .catch((err) => {
+        console.error("Failed to subscribe shortcut capture:", err);
+      });
+
     void Promise.all([
       fetchConfig(),
       fetchSetupState(),
       fetchSystemStatus(),
+      waitWindowLoaded,
+      document.fonts?.ready ?? Promise.resolve(),
+      setupSubPromise,
+      tabSubPromise,
+      shortcutSubPromise,
     ]).then(([cfg, st, sys]) => {
       if (!active) return;
       setConfig(cfg);
       syncDraftsFromConfig(cfg);
-      setSetup(st);
-      setStatus(sys);
+      applySetupState(st);
       setPermissions(sys.permissions);
 
       if (!userPickedTab) {
@@ -684,43 +991,40 @@ export function SettingsWindow() {
           setActiveTab("permissions");
         }
       }
+
+      // Force layout calculation and wait for a paint frame (with a short fallback timer
+      // because macOS WKWebView may throttle requestAnimationFrame while a window is hidden).
+      void document.body.offsetHeight;
+      let notified = false;
+      const fireReady = () => {
+        if (!active || notified) return;
+        notified = true;
+        void notifySettingsWindowReady();
+      };
+      const fallbackTimer = window.setTimeout(fireReady, 80);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          window.clearTimeout(fallbackTimer);
+          fireReady();
+        });
+      });
     });
 
-    void subscribeSetupState((next) => {
-      if (active) setSetup(next);
-    }).then((fn) => {
-      if (active) unlistenSetup = fn;
-      else fn();
-    });
-
-    void subscribeSettingsTab((tab) => {
-      if (active) {
-        setActiveTab(tab);
-      }
-    }).then((fn) => {
-      if (active) unlistenTab = fn;
-      else fn();
-    });
-
-    void subscribeShortcutCaptured((payload) => {
+    const handleWindowFocus = () => {
       if (!active) return;
-      setCapturingTarget(null);
-      void persistConfig((prev) => {
-        if (payload.target === "push_to_talk") {
-          return { ...prev, shortcut: payload.shortcut };
-        }
-        if (payload.target === "confirm") {
-          return { ...prev, confirm_shortcut: payload.shortcut };
-        }
-        return { ...prev, cancel_shortcut: payload.shortcut };
-      }, "ショートカットを更新しました");
-    }).then((fn) => {
-      if (active) unlistenShortcut = fn;
-      else fn();
-    });
+      void Promise.all([fetchSetupState(), checkMacosPermissions()])
+        .then(([st, perms]) => {
+          if (!active) return;
+          applySetupState(st);
+          setPermissions(perms);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", handleWindowFocus);
 
     return () => {
       active = false;
+      window.removeEventListener("focus", handleWindowFocus);
       if (feedbackTimer !== undefined) {
         window.clearTimeout(feedbackTimer);
       }
@@ -731,17 +1035,18 @@ export function SettingsWindow() {
     };
   });
 
-  const isDownloading = createMemo(
-    () => setup().phase === "downloading" || setup().phase === "loading",
+  const asrModels = createProjection<ModelCatalogItem[]>(
+    () => setup.models.filter((m) => m.kind === "asr"),
+    [],
   );
-  const modelsReady = createMemo(
-    () => setup().phase === "ready" && !setup().needsDownload,
+  const llmModels = createProjection<ModelCatalogItem[]>(
+    () => setup.models.filter((m) => m.kind === "llm"),
+    [],
   );
-  const remainingBytes = createMemo(() =>
-    setup()
-      .models.filter((m) => m.status !== "ready")
-      .reduce((acc, m) => acc + Math.max(0, m.totalBytes - m.downloadedBytes), 0),
-  );
+  const modelGroups = [
+    { id: "asr", title: "音声認識", models: asrModels },
+    { id: "llm", title: "AI", models: llmModels },
+  ];
   const permissionsMissing = createMemo(
     () =>
       !permissions().accessibility ||
@@ -774,17 +1079,78 @@ export function SettingsWindow() {
     }, "ショートカットを初期化しました");
   };
 
-  const handleDownload = async () => {
+  const handleDownloadRequired = async () => {
     setErrorBanner(null);
-    const next = await startModelDownload();
-    setSetup(next);
+    setConfirmDeleteId(null);
+    try {
+      const next = await startModelDownload();
+      applySetupState(next);
+    } catch (err) {
+      setErrorBanner(`ダウンロードを開始できませんでした: ${String(err)}`);
+    }
+  };
+
+  const handleDownloadModel = async (modelId: string) => {
+    setErrorBanner(null);
+    setConfirmDeleteId(null);
+    try {
+      const next = await downloadModel(modelId);
+      applySetupState(next);
+    } catch (err) {
+      setErrorBanner(`ダウンロードを開始できませんでした: ${String(err)}`);
+    }
+  };
+
+  const handleCancelDownload = async (modelId: string) => {
+    setErrorBanner(null);
+    try {
+      const next = await cancelModelDownload(modelId);
+      applySetupState(next);
+      flashSaved("ダウンロードをキャンセルしました");
+    } catch (err) {
+      setErrorBanner(`キャンセルに失敗しました: ${String(err)}`);
+    }
+  };
+
+  const handleDeleteModel = async (modelId: string, isPartial: boolean) => {
+    setErrorBanner(null);
+    setConfirmDeleteId(null);
+    setBusyModelId(modelId);
+    try {
+      const next = await deleteModel(modelId);
+      applySetupState(next);
+      flashSaved(
+        isPartial ? "一時ファイルを破棄しました" : "モデルを削除しました",
+      );
+    } catch (err) {
+      setErrorBanner(`削除に失敗しました: ${String(err)}`);
+    } finally {
+      setBusyModelId(null);
+    }
+  };
+
+  const handleActivateModel = async (modelId: string) => {
+    setErrorBanner(null);
+    setConfirmDeleteId(null);
+    setBusyModelId(modelId);
+    try {
+      const saved = await activateModel(modelId);
+      setConfig(saved);
+      syncDraftsFromConfig(saved);
+      const next = await fetchSetupState();
+      applySetupState(next);
+      flashSaved("使用モデルを切り替えました");
+    } catch (err) {
+      setErrorBanner(`モデルの切り替えに失敗しました: ${String(err)}`);
+    } finally {
+      setBusyModelId(null);
+    }
   };
 
   const handleRefreshPermissions = async () => {
     const perms = await checkMacosPermissions();
     setPermissions(perms);
-    const sys = await fetchSystemStatus();
-    setStatus(sys);
+    await fetchSystemStatus();
     flashSaved("権限状態を再確認しました");
   };
 
@@ -846,8 +1212,8 @@ export function SettingsWindow() {
     alert?: () => boolean;
   }> = [
     { id: "general", label: "一般" },
-    { id: "voice", label: "音声・AI" },
-    { id: "models", label: "モデル", alert: () => setup().needsDownload },
+    { id: "ai", label: "AI" },
+    { id: "models", label: "モデル", alert: () => setup.needsDownload },
     { id: "permissions", label: "権限", alert: permissionsMissing },
   ];
 
@@ -858,6 +1224,7 @@ export function SettingsWindow() {
       onValueChange={(next) => {
         if (next) {
           userPickedTab = true;
+          setConfirmDeleteId(null);
           if (capturingTarget() !== null) {
             void handleCancelCapture();
           }
@@ -1104,6 +1471,130 @@ export function SettingsWindow() {
                   />
                 </SectionGroup>
 
+                <SectionGroup title="音声認識">
+                  <SettingRow
+                    title="認識言語"
+                    description="全 14 言語および自動検出に対応"
+                    right={
+                      <Select
+                        value={cfg().asr.language ?? "auto"}
+                        items={ASR_LANGUAGE_OPTIONS}
+                        onValueChange={(val) => {
+                          if (!val) return;
+                          const nextLang = val === "auto" ? null : val;
+                          if (nextLang === (cfg().asr.language ?? null)) {
+                            return;
+                          }
+                          void persistConfig((prev) => ({
+                            ...prev,
+                            asr: { ...prev.asr, language: nextLang },
+                          }));
+                        }}
+                      >
+                        <SelectTrigger
+                          aria-label="認識言語"
+                          class={css({
+                            minWidth: "188px",
+                            padding: "6px 10px 6px 12px",
+                            borderRadius: "8px",
+                            bg: "rgba(255, 255, 255, 0.08)",
+                            color: "fg.primary",
+                            border: "none",
+                            fontSize: "12.5px",
+                            fontWeight: "500",
+                            cursor: "pointer",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: "8px",
+                            transition: "background-color 120ms ease",
+                            _hover: { bg: "rgba(255, 255, 255, 0.13)" },
+                          })}
+                        >
+                          <SelectValue
+                            class={css({
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            })}
+                          />
+                          <svg
+                            width="13"
+                            height="13"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                            style={{ opacity: 0.65, "flex-shrink": "0" }}
+                          >
+                            <path d="m6 9 6 6 6-6" />
+                          </svg>
+                        </SelectTrigger>
+
+                        <SelectContent
+                          class={css({
+                            minWidth: "220px",
+                            maxHeight: "260px",
+                            overflowY: "auto",
+                            padding: "4px",
+                            borderRadius: "10px",
+                            bg: "#212634",
+                            boxShadow: "0 14px 32px rgba(0, 0, 0, 0.52)",
+                            zIndex: 60,
+                            outline: "none",
+                          })}
+                        >
+                          <SelectList
+                            class={css({
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: "1px",
+                            })}
+                          >
+                            <For each={ASR_LANGUAGE_OPTIONS}>
+                              {(opt) => (
+                                <SelectItem
+                                  value={opt.value}
+                                  label={opt.label}
+                                  class={css({
+                                    padding: "7px 10px",
+                                    borderRadius: "7px",
+                                    fontSize: "12.5px",
+                                    color: "fg.primary",
+                                    cursor: "pointer",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: "10px",
+                                    outline: "none",
+                                    "&[data-highlighted]": {
+                                      bg: "rgba(255, 255, 255, 0.09)",
+                                    },
+                                  })}
+                                >
+                                  <SelectItemText />
+                                  <SelectItemIndicator
+                                    class={css({
+                                      color: "#8BAEF4",
+                                      fontSize: "12px",
+                                      fontWeight: "700",
+                                    })}
+                                  >
+                                    ✓
+                                  </SelectItemIndicator>
+                                </SelectItem>
+                              )}
+                            </For>
+                          </SelectList>
+                        </SelectContent>
+                      </Select>
+                    }
+                  />
+                </SectionGroup>
+
                 <SectionGroup
                   title="ショートカット"
                   caption="修飾キー単体（右 ⌥ / Fn など）も、キー組み合わせ（⌘ + Return / ⌥ + Space など）もそのまま押して登録できます。"
@@ -1168,7 +1659,7 @@ export function SettingsWindow() {
                                       onClick={() => void handleCancelCapture()}
                                       class={ghostButtonClass}
                                     >
-                                      中止
+                                      キャンセル
                                     </Button>
                                   </>
                                 }
@@ -1187,14 +1678,6 @@ export function SettingsWindow() {
                                 >
                                   {formatShortcut(row.value())}
                                 </kbd>
-                                <Button
-                                  onClick={() =>
-                                    void handleStartCapture(row.target)
-                                  }
-                                  class={tonalButtonClass}
-                                >
-                                  変更
-                                </Button>
                                 <Show when={isCustom()}>
                                   <Button
                                     onClick={() =>
@@ -1205,6 +1688,14 @@ export function SettingsWindow() {
                                     戻す
                                   </Button>
                                 </Show>
+                                <Button
+                                  onClick={() =>
+                                    void handleStartCapture(row.target)
+                                  }
+                                  class={tonalButtonClass}
+                                >
+                                  変更
+                                </Button>
                               </Show>
                             }
                           />
@@ -1260,11 +1751,10 @@ export function SettingsWindow() {
           </Show>
         </TabsPanel>
 
-        {/* TAB 2: Voice & AI */}
-        <TabsPanel value="voice">
+        {/* TAB 2: AI */}
+        <TabsPanel value="ai">
           <Show when={config()}>
             {(cfg) => {
-              const selectedLang = () => cfg().asr.language ?? "auto";
               const budgetPresetValue = () => {
                 const v = String(cfg().llm.reasoning_budget_tokens);
                 return BUDGET_PRESETS.some((p) => p.value === v) ? v : null;
@@ -1286,134 +1776,30 @@ export function SettingsWindow() {
                       margin: 0,
                     })}
                   >
-                    音声・AI
+                    AI
                   </h1>
 
-                  <SectionGroup title="音声認識">
+                  <SectionGroup title="整形・Reasoning">
                     <SettingRow
-                      title="認識言語"
-                      description="Cohere Transcribe 2 Nano が対応する全 14 言語および自動検出"
+                      title="入力欄の前後テキストをコンテキストに使う"
+                      description="カーソルや選択範囲の前後の文章を参照し、用語や文体に合わせて整形・編集します（パスワード欄は除外）"
                       right={
-                        <Select
-                          value={selectedLang()}
-                          items={ASR_LANGUAGE_OPTIONS}
-                          onValueChange={(val) => {
-                            if (!val) return;
-                            const nextLang = val === "auto" ? null : val;
-                            if (nextLang === (cfg().asr.language ?? null)) {
-                              return;
-                            }
+                        <ToggleSwitch
+                          label="入力欄の前後テキストをコンテキストに使う"
+                          checked={cfg().llm.use_surrounding_context}
+                          onChange={(checked) =>
                             void persistConfig((prev) => ({
                               ...prev,
-                              asr: { ...prev.asr, language: nextLang },
-                            }));
-                          }}
-                        >
-                          <SelectTrigger
-                            aria-label="認識言語"
-                            class={css({
-                              minWidth: "188px",
-                              padding: "6px 10px 6px 12px",
-                              borderRadius: "8px",
-                              bg: "rgba(255, 255, 255, 0.08)",
-                              color: "fg.primary",
-                              border: "none",
-                              fontSize: "12.5px",
-                              fontWeight: "500",
-                              cursor: "pointer",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: "8px",
-                              transition: "background-color 120ms ease",
-                              _hover: { bg: "rgba(255, 255, 255, 0.13)" },
-                            })}
-                          >
-                            <SelectValue
-                              class={css({
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              })}
-                            />
-                            <svg
-                              width="13"
-                              height="13"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              stroke-width="2"
-                              stroke-linecap="round"
-                              stroke-linejoin="round"
-                              aria-hidden="true"
-                              style={{ opacity: 0.65, "flex-shrink": "0" }}
-                            >
-                              <path d="m6 9 6 6 6-6" />
-                            </svg>
-                          </SelectTrigger>
-
-                          <SelectContent
-                            class={css({
-                              minWidth: "220px",
-                              maxHeight: "260px",
-                              overflowY: "auto",
-                              padding: "4px",
-                              borderRadius: "10px",
-                              bg: "#212634",
-                              boxShadow: "0 14px 32px rgba(0, 0, 0, 0.52)",
-                              zIndex: 60,
-                              outline: "none",
-                            })}
-                          >
-                            <SelectList
-                              class={css({
-                                display: "flex",
-                                flexDirection: "column",
-                                gap: "1px",
-                              })}
-                            >
-                              <For each={ASR_LANGUAGE_OPTIONS}>
-                                {(opt) => (
-                                  <SelectItem
-                                    value={opt.value}
-                                    label={opt.label}
-                                    class={css({
-                                      padding: "7px 10px",
-                                      borderRadius: "7px",
-                                      fontSize: "12.5px",
-                                      color: "fg.primary",
-                                      cursor: "pointer",
-                                      display: "flex",
-                                      alignItems: "center",
-                                      justifyContent: "space-between",
-                                      gap: "10px",
-                                      outline: "none",
-                                      "&[data-highlighted]": {
-                                        bg: "rgba(255, 255, 255, 0.09)",
-                                      },
-                                    })}
-                                  >
-                                    <SelectItemText />
-                                    <SelectItemIndicator
-                                      class={css({
-                                        color: "#8BAEF4",
-                                        fontSize: "12px",
-                                        fontWeight: "700",
-                                      })}
-                                    >
-                                      ✓
-                                    </SelectItemIndicator>
-                                  </SelectItem>
-                                )}
-                              </For>
-                            </SelectList>
-                          </SelectContent>
-                        </Select>
+                              llm: {
+                                ...prev.llm,
+                                use_surrounding_context: checked,
+                              },
+                            }))
+                          }
+                        />
                       }
                     />
-                  </SectionGroup>
-
-                  <SectionGroup title="AI 整形・Reasoning">
+                    <RowDivider />
                     <SettingRow
                       title="音声入力後に AI で自動整形"
                       description="誤変換の修復と自然な句読点調整を行います"
@@ -1697,7 +2083,7 @@ export function SettingsWindow() {
                           onClick={() => void handleResetPrompt("edit")}
                           class={ghostButtonClass}
                         >
-                          デフォルトに戻す
+                          戻す
                         </Button>
                       </div>
                       <Textarea
@@ -1751,7 +2137,7 @@ export function SettingsWindow() {
                           onClick={() => void handleResetPrompt("polish")}
                           class={ghostButtonClass}
                         >
-                          デフォルトに戻す
+                          戻す
                         </Button>
                       </div>
                       <Textarea
@@ -1781,7 +2167,7 @@ export function SettingsWindow() {
           </Show>
         </TabsPanel>
 
-        {/* TAB 3: Models (unified download + runtime status, never auto-closes) */}
+        {/* TAB 3: Models */}
         <TabsPanel value="models">
           <div
             class={css({
@@ -1798,263 +2184,80 @@ export function SettingsWindow() {
                 gap: "12px",
               })}
             >
-              <div
+              <h1
                 class={css({
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "4px",
+                  fontSize: "18px",
+                  fontWeight: "600",
+                  letterSpacing: "-0.02em",
+                  margin: 0,
                 })}
               >
-                <div
-                  class={css({
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "8px",
-                  })}
-                >
-                  <h1
-                    class={css({
-                      fontSize: "18px",
-                      fontWeight: "600",
-                      letterSpacing: "-0.02em",
-                      margin: 0,
-                    })}
-                  >
-                    モデル
-                  </h1>
-                  <Show when={modelsReady()}>
-                    <span
-                      class={css({
-                        padding: "2px 8px",
-                        borderRadius: "pill",
-                        bg: "rgba(52, 211, 153, 0.12)",
-                        color: "#6EE7B7",
-                        fontSize: "11px",
-                        fontWeight: "600",
-                      })}
-                    >
-                      準備完了
-                    </span>
-                  </Show>
-                </div>
-                <p
-                  class={css({
-                    fontSize: "12px",
-                    color: "fg.muted",
-                    margin: 0,
-                  })}
-                >
-                  {setup().phase === "downloading"
-                    ? "公式リポジトリから取得しています。中断しても次回から途中再開できます。"
-                    : setup().phase === "loading"
-                      ? "ダウンロードが完了しました。初回ロードを行っています…"
-                      : modelsReady()
-                        ? "すべての公式モデルがローカルに揃っています。完全オフラインで動作します。"
-                        : "初回のみ公式モデルをローカルに保存します。取得後はオフラインで動作します。"}
-                </p>
-              </div>
+                モデル
+              </h1>
 
-              <Show when={!modelsReady()}>
+              <Show when={setup.needsDownload && !setup.hasActiveDownloads}>
                 <Button
-                  disabled={isDownloading()}
-                  onClick={() => void handleDownload()}
+                  onClick={() => void handleDownloadRequired()}
                   class={primaryButtonClass}
                 >
-                  {setup().phase === "downloading"
-                    ? "ダウンロード中…"
-                    : setup().phase === "loading"
-                      ? "読み込み中…"
-                      : setup().phase === "error"
-                        ? "再開"
-                        : `ダウンロード (${formatBytes(remainingBytes())})`}
+                  すべてダウンロード
                 </Button>
               </Show>
             </div>
 
-            <Show when={setup().errorMessage}>
-              <div
-                class={css({
-                  padding: "10px 14px",
-                  borderRadius: "10px",
-                  bg: "accent.errorSoft",
-                  color: "accent.error",
-                  fontSize: "12px",
-                  lineHeight: "1.5",
-                  wordBreak: "break-word",
-                })}
-              >
-                {setup().errorMessage}
-              </div>
-            </Show>
-
-            <SectionGroup title="組み込みモデル">
-              <For each={setup().models}>
-                {(item, index) => {
-                  const pct = () =>
-                    item.totalBytes > 0
-                      ? Math.min(
-                          100,
-                          Math.round(
-                            (item.downloadedBytes / item.totalBytes) * 100,
-                          ),
-                        )
-                      : 0;
-                  const runtimeDetail = () =>
-                    item.id === "asr"
-                      ? status()?.asr.detail
-                      : status()?.llm.detail;
-
-                  return (
-                    <>
-                      <Show when={index() > 0}>
-                        <RowDivider />
-                      </Show>
-                      <div
-                        class={css({
-                          padding: "14px 16px",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: "7px",
-                        })}
-                      >
-                        <div
-                          class={css({
-                            display: "flex",
-                            alignItems: "baseline",
-                            justifyContent: "space-between",
-                            gap: "12px",
-                          })}
-                        >
-                          <div
-                            class={css({
-                              display: "flex",
-                              alignItems: "baseline",
-                              gap: "8px",
-                              minWidth: 0,
-                            })}
-                          >
-                            <span
-                              class={css({
-                                fontSize: "13px",
-                                fontWeight: "600",
-                                color: "fg.primary",
-                                whiteSpace: "nowrap",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                              })}
-                            >
-                              {item.name}
-                            </span>
-                            <span
-                              class={css({
-                                fontSize: "11px",
-                                color: "fg.subtle",
-                                flexShrink: 0,
-                              })}
-                            >
-                              {item.role}
-                            </span>
-                          </div>
-
-                          <span
-                            class={css({
-                              fontSize: "11px",
-                              fontFamily: "mono",
-                              fontVariantNumeric: "tabular-nums",
-                              flexShrink: 0,
-                            })}
-                            style={{
-                              color:
-                                item.status === "ready"
-                                  ? "#6EE7B7"
-                                  : item.status === "error"
-                                    ? "#FCA5A5"
-                                    : "var(--colors-fg-muted)",
-                            }}
-                          >
-                            {modelStatusLabel(item)}
-                          </span>
-                        </div>
-
-                        <div
-                          class={css({
-                            fontFamily: "mono",
-                            fontSize: "11px",
-                            color: "fg.subtle",
-                            whiteSpace: "nowrap",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                          })}
-                        >
-                          {item.repo}
-                        </div>
-
-                        <Show
-                          when={
-                            item.status === "downloading" ||
-                            item.status === "verifying" ||
-                            (item.status !== "ready" && item.downloadedBytes > 0)
+            <For each={modelGroups}>
+              {(group) => (
+                <Show when={group.models.length > 0}>
+                  <SectionGroup title={group.title}>
+                    <For each={group.models}>
+                      {(item, index) => (
+                        <ModelRow
+                          item={item}
+                          showDivider={index() > 0}
+                          isConfirmingDelete={confirmDeleteId() === item.id}
+                          isBusy={busyModelId() === item.id}
+                          onActivate={() => void handleActivateModel(item.id)}
+                          onDownload={() => void handleDownloadModel(item.id)}
+                          onCancel={() => void handleCancelDownload(item.id)}
+                          onRequestDelete={() => setConfirmDeleteId(item.id)}
+                          onCancelDelete={() => setConfirmDeleteId(null)}
+                          onConfirmDelete={(isPartial) =>
+                            void handleDeleteModel(item.id, isPartial)
                           }
-                        >
-                          <Progress value={pct()} max={100}>
-                            <ProgressTrack
-                              class={css({
-                                width: "100%",
-                                height: "4px",
-                                borderRadius: "pill",
-                                bg: "rgba(255, 255, 255, 0.08)",
-                                overflow: "hidden",
-                              })}
-                            >
-                              <ProgressIndicator
-                                class={css({
-                                  height: "100%",
-                                  borderRadius: "pill",
-                                  transition: "width 160ms linear",
-                                })}
-                                style={{
-                                  width: `${pct()}%`,
-                                  "background-color":
-                                    item.status === "error"
-                                      ? "var(--colors-accent-error)"
-                                      : "#4A74C9",
-                                }}
-                              />
-                            </ProgressTrack>
-                          </Progress>
-                        </Show>
+                        />
+                      )}
+                    </For>
+                  </SectionGroup>
+                </Show>
+              )}
+            </For>
 
-                        <Show when={item.status === "ready" && runtimeDetail()}>
-                          <span
-                            class={css({
-                              fontSize: "11px",
-                              color: "fg.subtle",
-                            })}
-                          >
-                            {runtimeDetail()}
-                          </span>
-                        </Show>
-                      </div>
-                    </>
-                  );
-                }}
-              </For>
-            </SectionGroup>
-
-            <SectionGroup title="保存先">
-              <div
+            <div
+              class={css({
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "0 4px",
+              })}
+            >
+              <span
                 class={css({
-                  padding: "12px 16px",
-                  fontFamily: "mono",
                   fontSize: "11.5px",
-                  color: "fg.muted",
-                  wordBreak: "break-all",
-                  userSelect: "text",
+                  color: "fg.subtle",
+                  fontVariantNumeric: "tabular-nums",
                 })}
               >
-                {setup().modelsDir}
-              </div>
-            </SectionGroup>
+                {setup.totalDiskBytes > 0
+                  ? `ローカル保存済み · ${formatBytes(setup.totalDiskBytes)}`
+                  : "モデル未保存"}
+              </span>
+              <Button
+                onClick={() => void openModelsDir()}
+                class={ghostButtonClass}
+              >
+                フォルダを開く
+              </Button>
+            </div>
           </div>
         </TabsPanel>
 
@@ -2075,38 +2278,16 @@ export function SettingsWindow() {
                 gap: "12px",
               })}
             >
-              <div
+              <h1
                 class={css({
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "10px",
+                  fontSize: "18px",
+                  fontWeight: "600",
+                  letterSpacing: "-0.02em",
+                  margin: 0,
                 })}
               >
-                <h1
-                  class={css({
-                    fontSize: "18px",
-                    fontWeight: "600",
-                    letterSpacing: "-0.02em",
-                    margin: 0,
-                  })}
-                >
-                  権限
-                </h1>
-                <Show when={!permissionsMissing()}>
-                  <span
-                    class={css({
-                      padding: "2px 9px",
-                      borderRadius: "pill",
-                      bg: "rgba(52, 211, 153, 0.12)",
-                      color: "#6EE7B7",
-                      fontSize: "11px",
-                      fontWeight: "600",
-                    })}
-                  >
-                    すべて許可済み
-                  </span>
-                </Show>
-              </div>
+                権限
+              </h1>
               <Button
                 onClick={() => void handleRefreshPermissions()}
                 class={tonalButtonClass}
@@ -2131,7 +2312,7 @@ export function SettingsWindow() {
                       }
                       class={tonalButtonClass}
                     >
-                      設定を開く
+                      開く
                     </Button>
                   </>
                 }
@@ -2149,7 +2330,7 @@ export function SettingsWindow() {
                       }
                       class={tonalButtonClass}
                     >
-                      設定を開く
+                      開く
                     </Button>
                   </>
                 }
@@ -2167,7 +2348,7 @@ export function SettingsWindow() {
                       }
                       class={tonalButtonClass}
                     >
-                      設定を開く
+                      開く
                     </Button>
                   </>
                 }

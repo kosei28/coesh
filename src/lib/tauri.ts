@@ -54,27 +54,63 @@ export async function subscribeHudState(
 export async function fetchSetupState(): Promise<SetupState> {
   if (!isTauriRuntime()) {
     return {
-      ...INITIAL_SETUP_STATE,
+      needsDownload: false,
+      hasActiveDownloads: false,
+      totalDiskBytes: 6_068_907_314,
       models: [
         {
-          id: "asr",
-          name: "Cohere Transcribe 2 Nano (公式)",
-          role: "音声認識 (ASR / Metal)",
+          id: "cohere-transcribe-2.0-nano",
+          kind: "asr",
+          modelKey: "CohereLabs/cohere-transcribe-2.0-nano",
+          name: "Cohere Transcribe 2 Nano",
+          specLabel: "450M · 高速",
+          description: "省メモリで高速に認識（推奨）",
           repo: "CohereLabs/cohere-transcribe-2.0-nano",
-          status: "missing",
-          downloadedBytes: 0,
+          status: "ready",
+          downloadedBytes: 913_966_034,
           totalBytes: 913_966_034,
           speedBps: 0,
+          errorMessage: null,
+          isActive: true,
+          isLoading: false,
+          isLoaded: true,
+          canDelete: false,
         },
         {
-          id: "llm",
-          name: "Gemma 4 E4B QAT (Google 公式)",
-          role: "選択テキストの AI 編集 (LLM / Metal)",
-          repo: "google/gemma-4-E4B-it-qat-q4_0-gguf / gemma-4-E4B_q4_0-it.gguf",
-          status: "missing",
+          id: "cohere-transcribe-2.0",
+          kind: "asr",
+          modelKey: "CohereLabs/cohere-transcribe-2.0",
+          name: "Cohere Transcribe 2",
+          specLabel: "2B · 高精度",
+          description: "長文や専門用語に強い高精度モデル（BF16）",
+          repo: "CohereLabs/cohere-transcribe-2.0",
+          status: "not_downloaded",
           downloadedBytes: 0,
+          totalBytes: 4_296_642_188,
+          speedBps: 0,
+          errorMessage: null,
+          isActive: false,
+          isLoading: false,
+          isLoaded: false,
+          canDelete: false,
+        },
+        {
+          id: "gemma-4-e4b",
+          kind: "llm",
+          modelKey: "gemma-4-E4B-it",
+          name: "Gemma 4 E4B QAT",
+          specLabel: "4B · Q4_0",
+          description: "文章整形・AI 編集用のローカルモデル",
+          repo: "google/gemma-4-E4B-it-qat-q4_0-gguf",
+          status: "ready",
+          downloadedBytes: 5_154_941_280,
           totalBytes: 5_154_941_280,
           speedBps: 0,
+          errorMessage: null,
+          isActive: true,
+          isLoading: false,
+          isLoaded: true,
+          canDelete: false,
         },
       ],
       modelsDir: "~/Library/Application Support/com.koe.app/models",
@@ -99,6 +135,36 @@ export async function startModelDownload(): Promise<SetupState> {
     return INITIAL_SETUP_STATE;
   }
   return invoke<SetupState>("start_model_download");
+}
+
+export async function downloadModel(modelId: string): Promise<SetupState> {
+  if (!isTauriRuntime()) {
+    return INITIAL_SETUP_STATE;
+  }
+  return invoke<SetupState>("download_model", { modelId });
+}
+
+export async function cancelModelDownload(
+  modelId: string,
+): Promise<SetupState> {
+  if (!isTauriRuntime()) {
+    return INITIAL_SETUP_STATE;
+  }
+  return invoke<SetupState>("cancel_model_download", { modelId });
+}
+
+export async function deleteModel(modelId: string): Promise<SetupState> {
+  if (!isTauriRuntime()) {
+    return INITIAL_SETUP_STATE;
+  }
+  return invoke<SetupState>("delete_model", { modelId });
+}
+
+export async function activateModel(modelId: string): Promise<AppConfig> {
+  if (!isTauriRuntime()) {
+    return fetchConfig();
+  }
+  return invoke<AppConfig>("activate_model", { modelId });
 }
 
 export async function dismissSetup(): Promise<void> {
@@ -155,6 +221,7 @@ export async function fetchConfig(): Promise<AppConfig> {
         polish_reasoning: false,
         reasoning_budget_tokens: 256,
         polish_dictation: true,
+        use_surrounding_context: true,
         edit_system_prompt: "",
         polish_system_prompt: "",
       },
@@ -239,6 +306,16 @@ export async function openConfigFile(): Promise<void> {
   await invoke("open_config_file");
 }
 
+export async function openModelsDir(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_models_dir");
+}
+
+export async function notifySettingsWindowReady(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("settings_window_ready");
+}
+
 export async function subscribeSettingsTab(
   handler: (tab: SettingsTabId) => void,
 ): Promise<UnlistenFn> {
@@ -249,11 +326,13 @@ export async function subscribeSettingsTab(
     const val = event.payload;
     if (
       val === "general" ||
-      val === "voice" ||
+      val === "ai" ||
       val === "models" ||
       val === "permissions"
     ) {
       handler(val);
+    } else if (val === "voice") {
+      handler("ai");
     }
   });
 }

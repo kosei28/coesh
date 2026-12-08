@@ -177,14 +177,24 @@ fn format_gemma4_chat_prompt(req: &EditRequest) -> String {
     prompt.push_str("<turn|>\n");
 
     if req.history.is_empty() {
-        let user_prompt = build_edit_user_prompt(&req.selected_text, &req.instruction);
+        let user_prompt = build_edit_user_prompt(
+            &req.selected_text,
+            &req.instruction,
+            req.context_before.as_deref(),
+            req.context_after.as_deref(),
+        );
         prompt.push_str("<|turn>user\n");
         prompt.push_str(&user_prompt);
         prompt.push_str("<turn|>\n");
     } else {
         for (idx, turn) in req.history.iter().enumerate() {
             let user_turn = if idx == 0 {
-                build_edit_user_prompt(&req.selected_text, &turn.instruction)
+                build_edit_user_prompt(
+                    &req.selected_text,
+                    &turn.instruction,
+                    req.context_before.as_deref(),
+                    req.context_after.as_deref(),
+                )
             } else {
                 build_followup_user_prompt(&turn.instruction)
             };
