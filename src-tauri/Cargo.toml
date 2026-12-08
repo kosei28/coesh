@@ -1,6 +1,7 @@
 [package]
 name = "coesh"
 version = "0.1.0"
+license = "MIT"
 description = "macOS push-to-talk voice dictation & AI editing app"
 edition = "2024"
 

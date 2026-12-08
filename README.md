@@ -100,3 +100,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 # 実 GPU・実モデル結合テスト & パフォーマンスベンチマーク（モデルダウンロード済み環境）
 cargo test --manifest-path src-tauri/Cargo.toml --release --lib -- --ignored --nocapture
 ```
+
+## ライセンス
+
+[MIT License](LICENSE)

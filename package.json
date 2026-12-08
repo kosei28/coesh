@@ -2,6 +2,7 @@
   "name": "coesh",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "description": "macOS push-to-talk voice dictation & AI text editing app (Cohere Transcribe 2 Nano + Gemma 4 E4B)",
   "type": "module",
   "packageManager": "pnpm@12.17.0",
