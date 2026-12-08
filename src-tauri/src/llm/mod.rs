@@ -35,7 +35,13 @@ pub struct EditResult {
     pub replacement_text: String,
 }
 
-pub type TokenCallback = Arc<dyn Fn(&str) + Send + Sync>;
+#[derive(Debug, Clone, Copy)]
+pub enum StreamEvent<'a> {
+    Delta(&'a str),
+    Reset,
+}
+
+pub type TokenCallback = Arc<dyn Fn(StreamEvent<'_>) + Send + Sync>;
 
 #[async_trait]
 pub trait LlmProvider: Send + Sync {

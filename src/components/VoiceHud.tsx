@@ -108,17 +108,22 @@ export function VoiceHud(props: VoiceHudProps) {
     }
   });
 
-  // Single persistent context line in AI Edit mode so switching listening -> editing -> reviewing
-  // never unmounts/remounts a row or jumps the window height:
-  // - listening: shows truncated target selection
-  // - editing / reviewing: shows the spoken edit instruction above the edited result
-  const editSubline = createMemo(() => {
-    if (!isEdit()) return "";
-    if (props.state.phase === "listening") {
-      const raw = props.state.selectedText?.replace(/\s+/g, " ").trim() ?? "";
-      return raw.length <= 64 ? raw : `${raw.slice(0, 64)}…`;
+  // Single persistent context line above the main body:
+  // - AI Edit listening: truncated target selection
+  // - AI Edit editing / reviewing: spoken edit instruction above the edited result
+  // - Dictate polishing: spoken raw transcript subtly above the polished result stream
+  const contextSubline = createMemo(() => {
+    if (isEdit()) {
+      if (props.state.phase === "listening") {
+        const raw = props.state.selectedText?.replace(/\s+/g, " ").trim() ?? "";
+        return raw.length <= 64 ? raw : `${raw.slice(0, 64)}…`;
+      }
+      if (props.state.phase === "editing" || props.state.phase === "reviewing") {
+        return props.state.committedText.replace(/\s+/g, " ").trim();
+      }
+      return "";
     }
-    if (props.state.phase === "editing" || props.state.phase === "reviewing") {
+    if (props.state.phase === "polishing") {
       return props.state.committedText.replace(/\s+/g, " ").trim();
     }
     return "";
@@ -249,8 +254,8 @@ export function VoiceHud(props: VoiceHudProps) {
             </Switch>
           </header>
 
-          {/* Persistent single-line context strip in AI Edit (selection while listening, instruction while editing/reviewing) */}
-          <Show when={editSubline().length > 0}>
+          {/* Subtle single-line context strip (AI Edit selection/instruction, or raw speech while polish is thinking) */}
+          <Show when={contextSubline().length > 0}>
             <div
               class={css({
                 fontSize: "11.5px",
@@ -261,7 +266,7 @@ export function VoiceHud(props: VoiceHudProps) {
                 textOverflow: "ellipsis",
               })}
             >
-              {editSubline()}
+              {contextSubline()}
             </div>
           </Show>
 
@@ -295,33 +300,25 @@ export function VoiceHud(props: VoiceHudProps) {
                 </div>
               </Match>
 
-              {/* Keep AI Edit editing/reviewing in a single stable branch even before token #1 arrives */}
+              {/* Unified LLM output branch for AI Edit (editing/reviewing) and Dictation polishing */}
               <Match
                 when={
-                  isEdit() &&
-                  (props.state.phase === "editing" ||
-                    props.state.phase === "reviewing")
+                  props.state.phase === "polishing" ||
+                  (isEdit() &&
+                    (props.state.phase === "editing" ||
+                      props.state.phase === "reviewing"))
                 }
               >
                 <Show
                   when={props.state.llmOutput.length > 0}
                   fallback={
                     <span class={css({ color: "fg.subtle", fontSize: "13.5px" })}>
-                      …
+                      {props.state.isThinking ? "Thinking…" : "…"}
                     </span>
                   }
                 >
                   <span>{props.state.llmOutput}</span>
                 </Show>
-              </Match>
-
-              <Match
-                when={
-                  props.state.phase === "polishing" &&
-                  props.state.llmOutput.length > 0
-                }
-              >
-                <span>{props.state.llmOutput}</span>
               </Match>
 
               <Match

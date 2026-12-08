@@ -4,7 +4,7 @@ use crate::asr::{
 use crate::audio::capture::AudioCapture;
 use crate::audio::vad::{NaturalSegmenter, SegmentEvent};
 use crate::config::{save_config, AppConfig, InputConfig, ShortcutConfig};
-use crate::llm::{build_llm_provider, EditRequest, EditTurn, LlmProvider};
+use crate::llm::{build_llm_provider, EditRequest, EditTurn, LlmProvider, StreamEvent};
 use crate::macos::hotkey::{
     HotkeyEvent, INTERCEPT_ESC_ONLY, INTERCEPT_NONE, INTERCEPT_REVIEW, INTERCEPT_VOICE_INPUT,
 };
@@ -61,6 +61,7 @@ pub struct HudState {
     pub provisional_text: String,
     pub selected_text: Option<String>,
     pub llm_output: String,
+    pub is_thinking: bool,
     pub error_message: Option<String>,
     pub asr_ready: bool,
     pub llm_ready: bool,
@@ -130,6 +131,7 @@ impl AppOrchestrator {
             provisional_text: String::new(),
             selected_text: None,
             llm_output: String::new(),
+            is_thinking: false,
             error_message: None,
             asr_ready: is_asr_model_ready(&cfg.asr),
             llm_ready: is_llm_model_ready(&cfg.llm),
@@ -509,6 +511,7 @@ impl AppOrchestrator {
             hud.provisional_text.clear();
             hud.selected_text = hud_preview_selection;
             hud.llm_output.clear();
+            hud.is_thinking = false;
             hud.error_message = None;
         }
         self.show_overlay();
@@ -913,6 +916,7 @@ impl AppOrchestrator {
                         hud.provisional_text.clear();
                         hud.selected_text = Some(original);
                         hud.llm_output = draft;
+                        hud.is_thinking = false;
                     }
                     self.show_overlay();
                     self.emit_hud();
@@ -944,6 +948,7 @@ impl AppOrchestrator {
                         hud.committed_text = final_transcript.clone();
                         hud.provisional_text.clear();
                         hud.llm_output.clear();
+                        hud.is_thinking = cfg.llm.polish_reasoning;
                     }
                     self.show_overlay();
                     self.emit_hud();
@@ -961,7 +966,7 @@ impl AppOrchestrator {
 
                     let orch_stream = Arc::clone(&self);
                     let cancel_cb = Arc::clone(&cancel);
-                    let on_delta = Arc::new(move |delta: &str| {
+                    let on_delta = Arc::new(move |ev: StreamEvent<'_>| {
                         if cancel_cb.load(Ordering::Acquire)
                             || orch_stream.session_seq.load(Ordering::SeqCst) != seq
                         {
@@ -969,7 +974,15 @@ impl AppOrchestrator {
                         }
                         {
                             let mut hud = orch_stream.hud.write();
-                            hud.llm_output.push_str(delta);
+                            match ev {
+                                StreamEvent::Delta(delta) => {
+                                    hud.is_thinking = false;
+                                    hud.llm_output.push_str(delta);
+                                }
+                                StreamEvent::Reset => {
+                                    hud.llm_output.clear();
+                                }
+                            }
                         }
                         orch_stream.emit_hud();
                     });
@@ -1043,6 +1056,7 @@ impl AppOrchestrator {
                     hud.committed_text = final_transcript.clone();
                     hud.provisional_text.clear();
                     hud.llm_output.clear();
+                    hud.is_thinking = cfg.llm.edit_reasoning;
                 }
                 self.emit_hud();
 
@@ -1059,7 +1073,7 @@ impl AppOrchestrator {
 
                 let orch_stream = Arc::clone(&self);
                 let cancel_cb = Arc::clone(&cancel);
-                let on_delta = Arc::new(move |delta: &str| {
+                let on_delta = Arc::new(move |ev: StreamEvent<'_>| {
                     if cancel_cb.load(Ordering::Acquire)
                         || orch_stream.session_seq.load(Ordering::SeqCst) != seq
                     {
@@ -1067,7 +1081,15 @@ impl AppOrchestrator {
                     }
                     {
                         let mut hud = orch_stream.hud.write();
-                        hud.llm_output.push_str(delta);
+                        match ev {
+                            StreamEvent::Delta(delta) => {
+                                hud.is_thinking = false;
+                                hud.llm_output.push_str(delta);
+                            }
+                            StreamEvent::Reset => {
+                                hud.llm_output.clear();
+                            }
+                        }
                     }
                     orch_stream.emit_hud();
                 });
@@ -1106,6 +1128,7 @@ impl AppOrchestrator {
                             hud.phase = HudPhase::Reviewing;
                             hud.selected_text = Some(original);
                             hud.llm_output = edit_res.replacement_text;
+                            hud.is_thinking = false;
                             hud.provisional_text.clear();
                         }
                         self.show_overlay();
@@ -1128,6 +1151,7 @@ impl AppOrchestrator {
             hud.visible = true;
             hud.phase = HudPhase::Error;
             hud.audio_level = 0.0;
+            hud.is_thinking = false;
             hud.error_message = Some(msg);
         }
         self.show_overlay();
@@ -1141,6 +1165,7 @@ impl AppOrchestrator {
             hud.visible = false;
             hud.phase = HudPhase::Idle;
             hud.audio_level = 0.0;
+            hud.is_thinking = false;
         }
         self.emit_hud();
         if let Some(win) = self.app.get_webview_window("overlay") {

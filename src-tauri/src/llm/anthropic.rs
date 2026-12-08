@@ -2,7 +2,7 @@ use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use crate::llm::{
     build_edit_user_prompt, build_followup_user_prompt, clean_llm_replacement, EditRequest,
-    EditResult, LlmProvider, TokenCallback,
+    EditResult, LlmProvider, StreamEvent, TokenCallback,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -177,7 +177,7 @@ impl LlmProvider for AnthropicLlmProvider {
                     if ev.kind == "content_block_delta" {
                         if let Some(txt) = ev.delta.and_then(|d| d.text) {
                             full_text.push_str(&txt);
-                            on_delta(&txt);
+                            on_delta(StreamEvent::Delta(&txt));
                         }
                     }
                 }

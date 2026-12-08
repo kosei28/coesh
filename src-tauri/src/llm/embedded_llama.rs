@@ -2,7 +2,7 @@ use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use crate::llm::{
     build_edit_user_prompt, build_followup_user_prompt, clean_llm_replacement, EditRequest,
-    EditResult, LlmProvider, TokenCallback,
+    EditResult, LlmProvider, StreamEvent, TokenCallback,
 };
 use crate::models::{is_llm_model_ready, llm_model_path};
 use anyhow::{Context, Result};
@@ -158,8 +158,9 @@ fn load_llama_model(path: &Path) -> Result<LoadedLlama> {
 ///
 /// - When `req.reasoning == false`: omits `<|think|>` in the system turn and ends with
 ///   `<|turn>model\n`, which is Gemma 4's native non-thinking mode (zero reasoning tokens).
-/// - When `req.reasoning == true`: injects `<|think|>\n` at the top of the system turn; the
-///   resulting `<|channel>thought\n...<channel|>` trace is filtered out before display/paste.
+/// - When `req.reasoning == true`: injects `<|think|>\n` at the top of the system turn and
+///   prefills `<|turn>model\n<|channel>thought\n` so the model always starts cleanly inside
+///   the thought channel (never omitting `<|channel>` and leaking thoughts during streaming).
 fn format_gemma4_chat_prompt(req: &EditRequest) -> String {
     let mut prompt = String::with_capacity(1024);
 
@@ -200,7 +201,11 @@ fn format_gemma4_chat_prompt(req: &EditRequest) -> String {
         prompt.push_str("<turn|>\n");
     }
 
-    prompt.push_str("<|turn>model\n");
+    if req.reasoning {
+        prompt.push_str("<|turn>model\n<|channel>thought\n");
+    } else {
+        prompt.push_str("<|turn>model\n");
+    }
     prompt
 }
 
@@ -245,10 +250,20 @@ fn run_llama_edit(
 
     let mut n_cur = tokens.len() as i32;
     let mut decoder = encoding_rs::UTF_8.new_decoder();
-    let mut full_text = String::new();
-    let mut filter = ThoughtStreamFilter::new();
+    let mut full_text = if req.reasoning {
+        String::from("<|channel>thought\n")
+    } else {
+        String::new()
+    };
+    let mut filter = if req.reasoning {
+        ThoughtStreamFilter::new_inside_thought("<channel|>")
+    } else {
+        ThoughtStreamFilter::new()
+    };
     let mut thought_tokens: u32 = 0;
     let mut forced_thought_close = false;
+    let mut orphan_close_resets: u32 = 0;
+    const BUDGET_SOFT_LANDING_TOKENS: u32 = 32;
 
     for _ in 0..max_gen {
         if req.cancel.load(Ordering::Acquire) {
@@ -273,9 +288,14 @@ fn run_llama_edit(
 
         if !piece.is_empty() {
             full_text.push_str(&piece);
-            if let Some(clean_chunk) = filter.push(&piece) {
+            let out = filter.push(&piece);
+            if out.reset {
+                orphan_close_resets += 1;
+                on_delta(StreamEvent::Reset);
+            }
+            if let Some(clean_chunk) = out.text {
                 if !clean_chunk.is_empty() {
-                    on_delta(&clean_chunk);
+                    on_delta(StreamEvent::Delta(&clean_chunk));
                 }
             }
         }
@@ -285,38 +305,57 @@ fn run_llama_edit(
         n_cur += 1;
         ctx.decode(&mut batch).context("llama.cpp decode failed")?;
 
-        // Enforce a concise thinking budget by closing the thought channel cleanly when exceeded.
+        // Enforce a concise thinking budget by waiting briefly for a line/sentence boundary
+        // and then closing the thought channel with Gemma 4's exact `<channel|>` closer
+        // (no trailing newline, so the model does not continue a bulleted thought list).
         if let Some(end_tag) = filter.active_end_tag() {
             thought_tokens += 1;
             if req.reasoning_budget_tokens > 0
                 && thought_tokens >= req.reasoning_budget_tokens
                 && !forced_thought_close
             {
-                forced_thought_close = true;
-                let close_str = format!("\n{end_tag}\n");
-                let close_tokens = vocab.tokenize(close_str.as_bytes(), false, true);
-                if !close_tokens.is_empty()
-                    && (n_cur as u32) + (close_tokens.len() as u32) < n_ctx
-                {
-                    batch.clear();
-                    let last_close = close_tokens.len() - 1;
-                    for (idx, &ctok) in close_tokens.iter().enumerate() {
-                        batch.add(ctok, n_cur, &[0], idx == last_close)?;
-                        n_cur += 1;
-                    }
-                    ctx.decode(&mut batch)
-                        .context("llama.cpp decode failed while closing thought channel")?;
-                    full_text.push_str(&close_str);
-                    if let Some(clean_chunk) = filter.push(&close_str) {
-                        if !clean_chunk.is_empty() {
-                            on_delta(&clean_chunk);
+                let at_sentence_break = piece.ends_with('\n')
+                    || piece.ends_with('.')
+                    || piece.ends_with('。')
+                    || piece.ends_with('!')
+                    || piece.ends_with('?')
+                    || piece.ends_with('！')
+                    || piece.ends_with('？');
+                let hard_cap = req
+                    .reasoning_budget_tokens
+                    .saturating_add(BUDGET_SOFT_LANDING_TOKENS);
+                if at_sentence_break || thought_tokens >= hard_cap {
+                    forced_thought_close = true;
+                    let close_str = format!("\nDone.\n{end_tag}");
+                    let close_tokens = vocab.tokenize(close_str.as_bytes(), false, true);
+                    if !close_tokens.is_empty()
+                        && (n_cur as u32) + (close_tokens.len() as u32) < n_ctx
+                    {
+                        batch.clear();
+                        let last_close = close_tokens.len() - 1;
+                        for (idx, &ctok) in close_tokens.iter().enumerate() {
+                            batch.add(ctok, n_cur, &[0], idx == last_close)?;
+                            n_cur += 1;
                         }
+                        ctx.decode(&mut batch)
+                            .context("llama.cpp decode failed while closing thought channel")?;
+                        full_text.push_str(&close_str);
+                        let out = filter.push(&close_str);
+                        if out.reset {
+                            orphan_close_resets += 1;
+                            on_delta(StreamEvent::Reset);
+                        }
+                        if let Some(clean_chunk) = out.text {
+                            if !clean_chunk.is_empty() {
+                                on_delta(StreamEvent::Delta(&clean_chunk));
+                            }
+                        }
+                        info!(
+                            thought_tokens,
+                            budget = req.reasoning_budget_tokens,
+                            "Reasoning token budget reached; closing thought channel"
+                        );
                     }
-                    info!(
-                        thought_tokens,
-                        budget = req.reasoning_budget_tokens,
-                        "Reasoning token budget reached; closing thought channel"
-                    );
                 }
             }
         }
@@ -326,6 +365,7 @@ fn run_llama_edit(
         info!(
             thought_tokens,
             forced_close = forced_thought_close,
+            orphan_close_resets,
             budget = req.reasoning_budget_tokens,
             "Gemma 4 reasoning edit finished"
         );
@@ -333,7 +373,7 @@ fn run_llama_edit(
 
     if let Some(tail) = filter.finish() {
         if !tail.is_empty() {
-            on_delta(&tail);
+            on_delta(StreamEvent::Delta(&tail));
         }
     }
 
@@ -354,6 +394,11 @@ struct ThoughtStreamFilter {
     emitted_any: bool,
 }
 
+struct FilterOutput {
+    reset: bool,
+    text: Option<String>,
+}
+
 impl ThoughtStreamFilter {
     fn new() -> Self {
         Self {
@@ -363,13 +408,22 @@ impl ThoughtStreamFilter {
         }
     }
 
+    fn new_inside_thought(end_tag: &'static str) -> Self {
+        Self {
+            buf: String::new(),
+            active_end_tag: Some(end_tag),
+            emitted_any: false,
+        }
+    }
+
     fn active_end_tag(&self) -> Option<&'static str> {
         self.active_end_tag
     }
 
-    fn push(&mut self, piece: &str) -> Option<String> {
+    fn push(&mut self, piece: &str) -> FilterOutput {
         self.buf.push_str(piece);
         let mut out = String::new();
+        let mut reset = false;
 
         loop {
             if let Some(end_tag) = self.active_end_tag {
@@ -394,27 +448,52 @@ impl ThoughtStreamFilter {
                 break;
             }
 
-            // Not inside a thought block: check if any start tag appears in `self.buf`
-            let earliest = THOUGHT_TAG_PAIRS
+            // Not inside a thought block: check if any start tag or stray closing tag appears in `self.buf`
+            let earliest_start = THOUGHT_TAG_PAIRS
                 .iter()
-                .filter_map(|&(start, end)| self.buf.find(start).map(|idx| (idx, start, end)))
+                .filter_map(|&(start, end)| self.buf.find(start).map(|idx| (idx, start, Some(end))))
+                .min_by_key(|&(idx, _, _)| idx);
+            let earliest_orphan_end = THOUGHT_TAG_PAIRS
+                .iter()
+                .filter_map(|&(_, end)| self.buf.find(end).map(|idx| (idx, end, None)))
                 .min_by_key(|&(idx, _, _)| idx);
 
-            if let Some((idx, start, end)) = earliest {
-                if idx > 0 {
-                    out.push_str(&self.buf[..idx]);
+            let earliest = match (earliest_start, earliest_orphan_end) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            if let Some((idx, tag, maybe_end)) = earliest {
+                if let Some(end) = maybe_end {
+                    if idx > 0 {
+                        out.push_str(&self.buf[..idx]);
+                    }
+                    self.buf.drain(..idx + tag.len());
+                    self.active_end_tag = Some(end);
+                } else {
+                    // Orphan closing tag outside a tracked thought block: everything emitted so far
+                    // was leaked reasoning, so reset the live HUD buffer and keep only what follows.
+                    out.clear();
+                    self.buf.drain(..idx + tag.len());
+                    let trimmed_len =
+                        self.buf.len() - self.buf.trim_start_matches(['\n', '\r']).len();
+                    if trimmed_len > 0 {
+                        self.buf.drain(..trimmed_len);
+                    }
+                    self.emitted_any = false;
+                    reset = true;
                 }
-                self.buf.drain(..idx + start.len());
-                self.active_end_tag = Some(end);
                 continue;
             }
 
-            // If buffer ends with a possible prefix of a start tag (starts with '<'), hold that tail
+            // If buffer ends with a possible prefix of any thought start/end tag, hold that tail
             if let Some(lt_idx) = self.buf.rfind('<') {
                 let tail = &self.buf[lt_idx..];
                 let maybe_tag_prefix = THOUGHT_TAG_PAIRS
                     .iter()
-                    .any(|&(start, _)| start.starts_with(tail));
+                    .any(|&(start, end)| start.starts_with(tail) || end.starts_with(tail));
                 if maybe_tag_prefix {
                     if lt_idx > 0 {
                         out.push_str(&self.buf[..lt_idx]);
@@ -429,19 +508,22 @@ impl ThoughtStreamFilter {
             break;
         }
 
-        if !self.emitted_any {
+        let text = if !self.emitted_any {
             let trimmed = out.trim_start_matches(['\n', '\r']);
             if trimmed.is_empty() {
-                return None;
+                None
+            } else {
+                let result = trimmed.to_string();
+                self.emitted_any = true;
+                Some(result)
             }
-            let result = trimmed.to_string();
-            self.emitted_any = true;
-            Some(result)
         } else if out.is_empty() {
             None
         } else {
             Some(out)
-        }
+        };
+
+        FilterOutput { reset, text }
     }
 
     fn finish(&mut self) -> Option<String> {
@@ -476,8 +558,8 @@ fn strip_thought_blocks(raw: &str) -> String {
                 break;
             }
         }
-        // Guard against orphan closing tags (e.g. `...<channel|>answer`)
-        if let Some(end_idx) = out.find(end_tag) {
+        // Guard against one or more orphan closing tags (e.g. `...<channel|>answer`)
+        while let Some(end_idx) = out.find(end_tag) {
             out.drain(..end_idx + end_tag.len());
         }
     }
@@ -510,7 +592,11 @@ mod tests {
             "丁寧な",
             "表現です。",
         ] {
-            if let Some(c) = filter.push(chunk) {
+            let res = filter.push(chunk);
+            if res.reset {
+                streamed.clear();
+            }
+            if let Some(c) = res.text {
                 streamed.push_str(&c);
             }
         }
@@ -519,10 +605,49 @@ mod tests {
         }
         assert_eq!(streamed, "丁寧な表現です。");
 
-        // Orphan closing tag guard
+        // Orphan closing tag guard (both final stripper and live streaming reset)
         assert_eq!(
             strip_thought_blocks("Thinking...<channel|>こんにちは。"),
             "こんにちは。"
         );
+        let mut orphan_filter = ThoughtStreamFilter::new();
+        let mut live = String::new();
+        for chunk in ["Leaked thinking...", "<channel|>\n", "最終回答です。"] {
+            let res = orphan_filter.push(chunk);
+            if res.reset {
+                live.clear();
+            }
+            if let Some(c) = res.text {
+                live.push_str(&c);
+            }
+        }
+        if let Some(tail) = orphan_filter.finish() {
+            live.push_str(&tail);
+        }
+        assert_eq!(live, "最終回答です。");
+
+        // Prefilled thought channel: zero tokens leak before `<channel|>`
+        let mut prefilled = ThoughtStreamFilter::new_inside_thought("<channel|>");
+        let mut out = String::new();
+        for chunk in [
+            "1. Fix typo.\n",
+            "2. Keep tone.",
+            "<chan",
+            "nel|>\n",
+            "修正後の",
+            "文章です。",
+        ] {
+            let res = prefilled.push(chunk);
+            if res.reset {
+                out.clear();
+            }
+            if let Some(c) = res.text {
+                out.push_str(&c);
+            }
+        }
+        if let Some(tail) = prefilled.finish() {
+            out.push_str(&tail);
+        }
+        assert_eq!(out, "修正後の文章です。");
     }
 }

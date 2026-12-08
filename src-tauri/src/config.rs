@@ -240,7 +240,7 @@ fn default_true() -> bool {
 }
 
 fn default_reasoning_budget_tokens() -> u32 {
-    192
+    256
 }
 
 fn default_polish_system_prompt() -> String {
@@ -400,7 +400,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.llm.edit_reasoning);
         assert!(!cfg.llm.polish_reasoning);
-        assert_eq!(cfg.llm.reasoning_budget_tokens, 192);
+        assert_eq!(cfg.llm.reasoning_budget_tokens, 256);
 
         // Legacy config.json with single `reasoning` field cleanly uses the new separate defaults.
         let legacy: AppConfig =

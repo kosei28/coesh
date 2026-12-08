@@ -2,7 +2,7 @@ use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use crate::llm::{
     build_edit_user_prompt, build_followup_user_prompt, clean_llm_replacement, EditRequest,
-    EditResult, LlmProvider, TokenCallback,
+    EditResult, LlmProvider, StreamEvent, TokenCallback,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -232,7 +232,7 @@ impl LlmProvider for OllamaLlmProvider {
                     if let Some(msg) = parsed.message {
                         if !msg.content.is_empty() {
                             full_text.push_str(&msg.content);
-                            on_delta(&msg.content);
+                            on_delta(StreamEvent::Delta(&msg.content));
                         }
                     }
                     if parsed.done == Some(true) {

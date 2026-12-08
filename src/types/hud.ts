@@ -21,6 +21,7 @@ export interface HudState {
   provisionalText: string;
   selectedText: string | null;
   llmOutput: string;
+  isThinking: boolean;
   errorMessage: string | null;
   asrReady: boolean;
   llmReady: boolean;
@@ -39,6 +40,7 @@ export const INITIAL_HUD_STATE: HudState = {
   provisionalText: "",
   selectedText: null,
   llmOutput: "",
+  isThinking: false,
   errorMessage: null,
   asrReady: false,
   llmReady: false,

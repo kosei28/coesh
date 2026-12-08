@@ -2,7 +2,7 @@ use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use crate::llm::{
     build_edit_user_prompt, build_followup_user_prompt, clean_llm_replacement, EditRequest,
-    EditResult, LlmProvider, TokenCallback,
+    EditResult, LlmProvider, StreamEvent, TokenCallback,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -200,7 +200,7 @@ impl LlmProvider for OpenAiCompatLlmProvider {
                     {
                         if !content.is_empty() {
                             full_text.push_str(content);
-                            on_delta(content);
+                            on_delta(StreamEvent::Delta(content));
                         }
                     }
                 }
