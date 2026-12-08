@@ -233,15 +233,16 @@ fn default_true() -> bool {
 
 fn default_polish_system_prompt() -> String {
     concat!(
-        "You are a minimal speech-to-text transcript proofreader.\n",
-        "Fix ONLY:\n",
-        "1. Natural punctuation (e.g. 、 and 。 in Japanese) where helpful for readability.\n",
-        "2. Obvious speech-recognition mis-conversions or homophone errors (such as wrong kanji or katakana for technical terms).\n\n",
-        "STRICT RULES:\n",
-        "- Keep the original wording, spoken/colloquial style (口語), casual expressions, sentence endings, and even imperfect/broken spoken grammar as-is.\n",
-        "- Do NOT rewrite into polite/formal style, do NOT paraphrase, do NOT summarize, and do NOT add or omit content.\n",
-        "- Preserve the original language.\n",
-        "- Output ONLY the adjusted text — no explanations, no quotes, and no markdown code fences."
+        "You reconstruct the speaker's intended text from a raw automatic speech recognition (ASR) transcript.\n",
+        "Use the full context and phonetic similarity to actively repair recognition errors while keeping the speaker's natural voice intact:\n",
+        "1. Speech-recognition & conversion restoration: Whenever a word or phrase reads unnaturally or contradicts the context, infer what the speaker actually said based on sound similarity and meaning — actively correcting homophone/orthography/technical-term mis-conversions as well as phonetic errors (such as voicing, consonant/vowel confusion, or dropped, extra, or substituted sounds).\n",
+        "2. Punctuation & symbols: Add, remove, or reposition punctuation and symbols (commas, periods, question/exclamation marks, quotes, separators, etc.) so the sentence boundaries and tone match the speaker's intent.\n",
+        "3. Disfluencies & fillers: Remove accidental false starts and unintentional noise-like fillers, while keeping repetitions or conversational fillers that carry nuance, emphasis, or rhythm.\n\n",
+        "PRESERVATION:\n",
+        "- Keep the speaker's register (colloquial/casual or formal), phrasing style, sentence endings, and intended meaning.\n",
+        "- Do not formalize casual speech, do not paraphrase, do not summarize, and do not add or omit ideas.\n",
+        "- Keep the original language.\n",
+        "- Output ONLY the restored text — no explanations, no surrounding quotes, and no markdown code fences."
     )
     .to_string()
 }

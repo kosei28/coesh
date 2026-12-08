@@ -6,6 +6,9 @@ const FRAME_MS: u64 = 20;
 const FRAME_SAMPLES: usize = (TARGET_SAMPLE_RATE as u64 * FRAME_MS / 1000) as usize;
 /// Sliding energy window (5 frames = 100ms) for finding the quietest valley when splitting.
 const ENERGY_WINDOW_FRAMES: usize = 5;
+/// Brief natural breath duration (ms) used to trigger a clean zero-overlap checkpoint
+/// once the buffer enters the soft checkpoint window (`max_chunk_ms - 2 * split_search_window_ms`).
+const SOFT_CHECKPOINT_BREATH_MS: u64 = 140;
 
 #[derive(Debug, Clone)]
 pub enum SegmentEvent {
@@ -34,6 +37,7 @@ pub struct NaturalSegmenter {
     active_frame_rms: Vec<f32>,
     peak_rms: f32,
     voiced_ms: u64,
+    trailing_silence_ms: u64,
     ms_since_last_provisional: u64,
     has_new_speech_since_provisional: bool,
 }
@@ -47,6 +51,7 @@ impl NaturalSegmenter {
             active_frame_rms: Vec::new(),
             peak_rms: 0.0,
             voiced_ms: 0,
+            trailing_silence_ms: 0,
             ms_since_last_provisional: 0,
             has_new_speech_since_provisional: false,
         }
@@ -99,12 +104,33 @@ impl NaturalSegmenter {
 
         if rms >= self.cfg.speech_rms_threshold {
             self.voiced_ms += FRAME_MS;
+            self.trailing_silence_ms = 0;
             self.has_new_speech_since_provisional = true;
+        } else {
+            self.trailing_silence_ms += FRAME_MS;
         }
 
-        // 1. Cohere-aligned chunk boundary: when active buffer reaches `max_chunk_ms` (35s),
-        // split cleanly at the quietest energy valley within the last `split_search_window_ms` (5s).
+        // 1a. Soft natural-breath checkpoint: once inside the trailing checkpoint window
+        // (e.g. 25s..35s), split cleanly right at the end of the first brief >=140ms breath
+        // so chunk #2 starts empty (0ms leftover) and live preview continues seamlessly.
         let active_ms = (self.active_segment.len() as u64 * 1000) / TARGET_SAMPLE_RATE as u64;
+        let soft_chunk_ms = self
+            .cfg
+            .max_chunk_ms
+            .saturating_sub(self.cfg.split_search_window_ms.saturating_mul(2));
+        if soft_chunk_ms > 0
+            && active_ms >= soft_chunk_ms
+            && self.voiced_ms >= self.cfg.min_speech_ms
+            && self.trailing_silence_ms >= SOFT_CHECKPOINT_BREATH_MS
+        {
+            let committed = std::mem::take(&mut self.active_segment);
+            self.reset();
+            events.push(SegmentEvent::Committed(committed));
+            return;
+        }
+
+        // 1b. Hard Cohere-aligned chunk boundary: if no breath occurred by `max_chunk_ms` (35s),
+        // split cleanly at the quietest energy valley within the last `split_search_window_ms` (5s).
         if active_ms >= self.cfg.max_chunk_ms {
             let split_frame = self.find_quietest_split_frame();
             let split_sample = (split_frame * FRAME_SAMPLES).min(self.active_segment.len());
@@ -185,6 +211,7 @@ impl NaturalSegmenter {
         self.active_frame_rms.clear();
         self.peak_rms = 0.0;
         self.voiced_ms = 0;
+        self.trailing_silence_ms = 0;
         self.ms_since_last_provisional = 0;
         self.has_new_speech_since_provisional = false;
     }

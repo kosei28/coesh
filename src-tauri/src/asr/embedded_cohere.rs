@@ -917,9 +917,7 @@ fn run_inference(
         return Ok(String::new());
     }
 
-    let (feat_vec, total_frames) =
-        extract_log_mel_features(samples, &engine.frontend, &engine.device)?;
-    let features = Tensor::from_vec(feat_vec, (1, total_frames, 128), &engine.device)?;
+    let features = extract_log_mel_features(samples, &engine.frontend, &engine.device)?;
 
     // 1. Run 24-layer FastConformer encoder
     let enc_hidden = engine.encoder.forward(&features)?;
@@ -1006,15 +1004,14 @@ fn extract_log_mel_features(
     samples: &[f32],
     frontend: &FrontendTables,
     device: &Device,
-) -> candle_core::Result<(Vec<f32>, usize)> {
+) -> candle_core::Result<Tensor> {
     let n = samples.len();
     let n_bins = FFT_SIZE / 2 + 1; // 257
     let n_mels = 128usize;
     let valid_frames = n / HOP_SIZE;
-    let total_frames = valid_frames + 1;
 
     if valid_frames == 0 {
-        return Ok((vec![0.0; n_mels], 1));
+        return Tensor::zeros((1, 1, n_mels), DType::F32, device);
     }
 
     let mut pre = Vec::with_capacity(n);
@@ -1027,7 +1024,7 @@ fn extract_log_mel_features(
     let fft = planner.plan_fft_forward(FFT_SIZE);
     let pad_left = (FFT_SIZE - WIN_SIZE) / 2; // 56
     let half_win = (WIN_SIZE / 2) as isize; // 200
-    let eps_log = 2.0_f32.powi(-24);
+    let eps_log = 2.0_f64.powi(-24);
 
     let mut power_all = vec![0.0_f32; valid_frames * n_bins];
     let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); FFT_SIZE];
@@ -1052,47 +1049,24 @@ fn extract_log_mel_features(
         }
     }
 
-    // Project [valid_frames, 257] x [257, 128] on Metal GPU for <1ms Mel filterbank
+    // Project [valid_frames, 257] x [257, 128] + log + per-bin standardization directly on device
+    // (avoids CPU<->GPU roundtrip and large debug-mode loops on 25-35s buffers).
     let power_t = Tensor::from_vec(power_all, (valid_frames, n_bins), device)?;
-    let mel_energies = power_t
-        .matmul(&frontend.mel_matrix_t)?
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
+    let mel_energies = power_t.matmul(&frontend.mel_matrix_t)?;
+    let log_mel = (mel_energies + eps_log)?.log()?;
+    let mean = log_mel.mean_keepdim(0)?;
+    let centered = log_mel.broadcast_sub(&mean)?;
+    let normed = if valid_frames > 1 {
+        let var = (centered.sqr()?.sum_keepdim(0)? / ((valid_frames - 1) as f64))?;
+        let denom = (var.sqrt()? + 1e-5_f64)?;
+        centered.broadcast_div(&denom)?
+    } else {
+        centered
+    };
 
-    let mut features = vec![0.0_f32; total_frames * n_mels];
-    for i in 0..(valid_frames * n_mels) {
-        features[i] = (mel_energies[i] + eps_log).ln();
-    }
-
-    let vf_f64 = valid_frames as f64;
-    for m in 0..n_mels {
-        let mut sum = 0.0_f64;
-        for f in 0..valid_frames {
-            sum += features[f * n_mels + m] as f64;
-        }
-        let mean = sum / vf_f64;
-
-        let std = if valid_frames > 1 {
-            let mut var_sum = 0.0_f64;
-            for f in 0..valid_frames {
-                let d = features[f * n_mels + m] as f64 - mean;
-                var_sum += d * d;
-            }
-            (var_sum / (vf_f64 - 1.0)).sqrt()
-        } else {
-            0.0
-        };
-
-        let denom = (std + 1e-5) as f32;
-        let mean_f32 = mean as f32;
-        for f in 0..valid_frames {
-            let idx = f * n_mels + m;
-            features[idx] = (features[idx] - mean_f32) / denom;
-        }
-    }
-
-    Ok((features, total_frames))
+    // Append 1 trailing zero frame matching NeMo/Cohere `total_frames = valid_frames + 1`
+    let pad = Tensor::zeros((1, n_mels), DType::F32, device)?;
+    Tensor::cat(&[&normed, &pad], 0)?.unsqueeze(0)
 }
 
 fn compute_rope(
@@ -1235,5 +1209,14 @@ mod tests {
             .unwrap();
         let probs = ops::softmax_last_dim(&attn).unwrap();
         assert_eq!(probs.dims(), &[1, 8, 6, 6]);
+
+        // Verify GPU log-mel + per-bin standardization pipeline on Metal
+        let frontend = FrontendTables {
+            window: vec![0.5; WIN_SIZE],
+            mel_matrix_t: Tensor::ones((FFT_SIZE / 2 + 1, 128), DType::F32, &device).unwrap(),
+        };
+        let dummy_audio = vec![0.01_f32; 16_000];
+        let feats = extract_log_mel_features(&dummy_audio, &frontend, &device).unwrap();
+        assert_eq!(feats.dims(), &[1, 101, 128]);
     }
 }

@@ -1,8 +1,15 @@
 use crate::config::ShortcutConfig;
 use parking_lot::RwLock;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Do not intercept Enter or Escape (normal pass-through).
+pub const INTERCEPT_NONE: u8 = 0;
+/// Intercept Escape only (e.g. during AI editing / edit listening to cancel immediately).
+pub const INTERCEPT_ESC_ONLY: u8 = 1;
+/// Intercept both Enter (confirm edit) and Escape (cancel edit) during AI edit review.
+pub const INTERCEPT_REVIEW: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
@@ -14,30 +21,30 @@ pub enum HotkeyEvent {
 
 /// Start a global macOS `CGEventTap` listener on a dedicated background thread.
 /// Supports dynamic shortcut updates via `shortcut` without restarting the tap,
-/// and intercepts Return / Escape when `review_active` is `true` during AI edit review.
+/// and intercepts Return / Escape according to `intercept_mode`.
 pub fn spawn_hotkey_listener(
     shortcut: Arc<RwLock<ShortcutConfig>>,
-    review_active: Arc<AtomicBool>,
+    intercept_mode: Arc<AtomicU8>,
     tx: mpsc::UnboundedSender<HotkeyEvent>,
 ) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        imp::spawn(shortcut, review_active, tx)
+        imp::spawn(shortcut, intercept_mode, tx)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (shortcut, review_active, tx);
+        let _ = (shortcut, intercept_mode, tx);
         Ok(())
     }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::HotkeyEvent;
+    use super::{HotkeyEvent, INTERCEPT_ESC_ONLY, INTERCEPT_NONE, INTERCEPT_REVIEW};
     use crate::config::ShortcutConfig;
     use parking_lot::RwLock;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::Arc;
     use tokio::sync::mpsc;
     use tracing::{error, info, warn};
@@ -103,7 +110,7 @@ mod imp {
 
     struct TapContext {
         shortcut: Arc<RwLock<ShortcutConfig>>,
-        review_active: Arc<AtomicBool>,
+        intercept_mode: Arc<AtomicU8>,
         tx: mpsc::UnboundedSender<HotkeyEvent>,
         is_pressed: AtomicBool,
         swallow_return_up: AtomicBool,
@@ -150,19 +157,21 @@ mod imp {
             }
         }
 
-        // Intercept plain Return / Escape while AI edit review HUD is open
-        if event_type == K_CG_EVENT_KEY_DOWN
-            && ctx.review_active.load(Ordering::Acquire)
-            && (flags & NON_SHIFT_MOD_MASK) == 0
-        {
-            if keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER {
-                ctx.review_active.store(false, Ordering::SeqCst);
+        // Intercept plain Return / Escape according to current AI edit state
+        if event_type == K_CG_EVENT_KEY_DOWN && (flags & NON_SHIFT_MOD_MASK) == 0 {
+            let mode = ctx.intercept_mode.load(Ordering::Acquire);
+            if mode == INTERCEPT_REVIEW
+                && (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER)
+            {
+                ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
                 ctx.swallow_return_up.store(true, Ordering::Release);
                 let _ = ctx.tx.send(HotkeyEvent::ConfirmEdit);
                 return std::ptr::null_mut();
             }
-            if keycode == KEYCODE_ESCAPE {
-                ctx.review_active.store(false, Ordering::SeqCst);
+            if (mode == INTERCEPT_REVIEW || mode == INTERCEPT_ESC_ONLY)
+                && keycode == KEYCODE_ESCAPE
+            {
+                ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
                 ctx.swallow_escape_up.store(true, Ordering::Release);
                 let _ = ctx.tx.send(HotkeyEvent::CancelEdit);
                 return std::ptr::null_mut();
@@ -211,7 +220,7 @@ mod imp {
 
     pub fn spawn(
         shortcut: Arc<RwLock<ShortcutConfig>>,
-        review_active: Arc<AtomicBool>,
+        intercept_mode: Arc<AtomicU8>,
         tx: mpsc::UnboundedSender<HotkeyEvent>,
     ) -> anyhow::Result<()> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -221,7 +230,7 @@ mod imp {
             .spawn(move || {
                 let ctx = Box::new(TapContext {
                     shortcut,
-                    review_active,
+                    intercept_mode,
                     tx,
                     is_pressed: AtomicBool::new(false),
                     swallow_return_up: AtomicBool::new(false),

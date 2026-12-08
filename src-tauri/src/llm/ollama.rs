@@ -7,6 +7,7 @@ use crate::llm::{
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Local Ollama LLM provider — defaults to `gemma4:e4b` on `http://127.0.0.1:11434`.
@@ -211,6 +212,9 @@ impl LlmProvider for OllamaLlmProvider {
         let mut full_text = String::new();
 
         while let Some(chunk_res) = stream.next().await {
+            if req.cancel.load(Ordering::Acquire) {
+                anyhow::bail!("Cancelled");
+            }
             let chunk = chunk_res?;
             let text_piece = String::from_utf8_lossy(&chunk);
             line_buf.push_str(&text_piece);

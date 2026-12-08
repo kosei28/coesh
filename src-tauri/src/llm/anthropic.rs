@@ -7,6 +7,7 @@ use crate::llm::{
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Native Anthropic Messages API provider (for easy cloud swapping via config).
@@ -160,6 +161,9 @@ impl LlmProvider for AnthropicLlmProvider {
         let mut full_text = String::new();
 
         while let Some(chunk_res) = stream.next().await {
+            if req.cancel.load(Ordering::Acquire) {
+                anyhow::bail!("Cancelled");
+            }
             let chunk = chunk_res?;
             line_buf.push_str(&String::from_utf8_lossy(&chunk));
 

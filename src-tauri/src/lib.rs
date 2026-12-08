@@ -167,7 +167,7 @@ pub fn run() {
             let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel::<HotkeyEvent>();
             if let Err(err) = spawn_hotkey_listener(
                 Arc::clone(&shortcut),
-                orchestrator.review_active_flag(),
+                orchestrator.key_intercept_mode(),
                 hotkey_tx,
             ) {
                 warn!("Global hotkey listener could not start yet: {err}");

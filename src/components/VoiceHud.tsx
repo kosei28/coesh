@@ -380,24 +380,75 @@ export function VoiceHud(props: VoiceHudProps) {
             <Show
               when={props.state.phase === "reviewing"}
               fallback={
-                <span>
-                  <kbd
+                <Show
+                  when={props.state.phase === "editing"}
+                  fallback={
+                    <span>
+                      <kbd
+                        class={css({
+                          fontFamily: "mono",
+                          fontSize: "10px",
+                          padding: "1px 5px",
+                          borderRadius: "5px",
+                          bg: "surface.inset",
+                          borderWidth: "1px",
+                          borderStyle: "solid",
+                          borderColor: "surface.insetBorder",
+                          color: "fg.muted",
+                        })}
+                      >
+                        {props.state.shortcutLabel}
+                      </kbd>{" "}
+                      を離すと確定
+                    </span>
+                  }
+                >
+                  <span
                     class={css({
-                      fontFamily: "mono",
-                      fontSize: "10px",
-                      padding: "1px 5px",
-                      borderRadius: "5px",
-                      bg: "surface.inset",
-                      borderWidth: "1px",
-                      borderStyle: "solid",
-                      borderColor: "surface.insetBorder",
-                      color: "fg.muted",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      flexWrap: "wrap",
                     })}
                   >
-                    {props.state.shortcutLabel}
-                  </kbd>{" "}
-                  を離すと確定
-                </span>
+                    <span>
+                      <kbd
+                        class={css({
+                          fontFamily: "mono",
+                          fontSize: "10px",
+                          padding: "1px 5px",
+                          borderRadius: "5px",
+                          bg: "surface.inset",
+                          borderWidth: "1px",
+                          borderStyle: "solid",
+                          borderColor: "surface.insetBorder",
+                          color: "fg.muted",
+                        })}
+                      >
+                        Esc
+                      </kbd>{" "}
+                      キャンセル
+                    </span>
+                    <span>
+                      <kbd
+                        class={css({
+                          fontFamily: "mono",
+                          fontSize: "10px",
+                          padding: "1px 5px",
+                          borderRadius: "5px",
+                          bg: "surface.inset",
+                          borderWidth: "1px",
+                          borderStyle: "solid",
+                          borderColor: "surface.insetBorder",
+                          color: "accent.edit",
+                        })}
+                      >
+                        {props.state.shortcutLabel}
+                      </kbd>{" "}
+                      割り込み指示
+                    </span>
+                  </span>
+                </Show>
               }
             >
               <span

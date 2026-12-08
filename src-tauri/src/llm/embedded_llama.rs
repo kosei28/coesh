@@ -15,6 +15,7 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::info;
 
@@ -113,9 +114,15 @@ impl LlmProvider for EmbeddedLlamaLlmProvider {
         let cfg = self.cfg.clone();
 
         tokio::task::spawn_blocking(move || {
+            if req_owned.cancel.load(Ordering::Acquire) {
+                anyhow::bail!("Cancelled");
+            }
             let mut guard = loaded_arc
                 .lock()
                 .map_err(|_| anyhow::anyhow!("LLM engine lock poisoned"))?;
+            if req_owned.cancel.load(Ordering::Acquire) {
+                anyhow::bail!("Cancelled");
+            }
             if guard.is_none() {
                 anyhow::ensure!(
                     is_llm_model_ready(&cfg),
@@ -125,6 +132,9 @@ impl LlmProvider for EmbeddedLlamaLlmProvider {
             }
             let engine = guard.as_ref().unwrap();
             let raw = run_llama_edit(engine, &req_owned, &on_delta)?;
+            if req_owned.cancel.load(Ordering::Acquire) {
+                anyhow::bail!("Cancelled");
+            }
             let stripped = strip_thought_blocks(&raw);
             Ok(EditResult {
                 replacement_text: clean_llm_replacement(&stripped, &req_owned.selected_text),
@@ -234,6 +244,9 @@ fn run_llama_edit(
     let mut filter = ThoughtStreamFilter::new();
 
     for _ in 0..max_gen {
+        if req.cancel.load(Ordering::Acquire) {
+            break;
+        }
         let token = sampler.sample(&ctx, batch.n_tokens() - 1);
         sampler.accept(token);
 

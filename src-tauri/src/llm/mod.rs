@@ -6,6 +6,7 @@ pub mod openai_compat;
 use crate::asr::ProviderHealth;
 use crate::config::LlmConfig;
 use async_trait::async_trait;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -21,8 +22,10 @@ pub struct EditRequest {
     pub system_prompt: String,
     pub temperature: f32,
     pub reasoning: bool,
-    /// Previous follow-up edit turns in the same interactive review session.
+    /// Previous edit turns while the current floating HUD session has remained open.
     pub history: Vec<EditTurn>,
+    /// Cooperative cancellation flag checked per token/chunk so Esc or shortcut interruption aborts immediately.
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,7 +77,7 @@ pub fn build_edit_user_prompt(selected_text: &str, instruction: &str) -> String 
 
 pub fn build_followup_user_prompt(instruction: &str) -> String {
     format!(
-        "<follow_up_instruction>\n{instruction}\n</follow_up_instruction>\n\nApply this follow-up instruction to your previous edited text and output ONLY the updated replacement text:"
+        "<follow_up_instruction>\n{instruction}\n</follow_up_instruction>\n\nApply this follow-up instruction using the conversation history (you may refer back to the original <selected_text> or any earlier draft in this session) and output ONLY the updated replacement text:"
     )
 }
 
