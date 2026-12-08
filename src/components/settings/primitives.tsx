@@ -1,4 +1,10 @@
 import type { JSX } from "@solidjs/web";
+import {
+  AccordionHeader,
+  AccordionItem,
+  AccordionPanel,
+  AccordionTrigger,
+} from "@ui-sdk/solid/accordion";
 import { Button } from "@ui-sdk/solid/button";
 import { Field, FieldLabel } from "@ui-sdk/solid/field";
 import {
@@ -8,15 +14,22 @@ import {
   NumberInputGroup,
   NumberInputIncrement,
 } from "@ui-sdk/solid/number-input";
+import { Separator } from "@ui-sdk/solid/separator";
 import { Switch as UiSwitch, SwitchThumb } from "@ui-sdk/solid/switch";
 import { Textarea } from "@ui-sdk/solid/textarea";
-import { createEffect, createSignal, Match, Show, Switch } from "solid-js";
+import { createEffect, createSignal, Show } from "solid-js";
 import { css, cva } from "../../../styled-system/css";
-import type { SettingsTabId } from "../../types/index.ts";
+import { CheckIcon, ChevronDownIcon, RotateCcwIcon } from "./icons.tsx";
 
 export const buttonRecipe = cva({
   base: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: "6px",
     border: "none",
+    lineHeight: "1",
+    whiteSpace: "nowrap",
     cursor: "pointer",
     transition:
       "background-color 120ms ease, color 120ms ease, opacity 120ms ease",
@@ -25,56 +38,65 @@ export const buttonRecipe = cva({
       outlineColor: "accent.primaryText",
       outlineOffset: "1px",
     },
-    _disabled: { opacity: 0.45, cursor: "not-allowed" },
+    _disabled: { opacity: 0.4, cursor: "not-allowed" },
   },
   variants: {
     variant: {
       tonal: {
-        padding: "6px 12px",
-        borderRadius: "8px",
         bg: "surface.control",
         color: "fg.primary",
-        fontSize: "12px",
         fontWeight: "500",
         _hover: { bg: "surface.controlHover" },
       },
       primary: {
-        padding: "7px 14px",
-        borderRadius: "8px",
         bg: "fg.primary",
         color: "fg.onPrimary",
-        fontSize: "12px",
         fontWeight: "600",
         _hover: { opacity: 0.9 },
       },
       danger: {
-        padding: "6px 11px",
-        borderRadius: "8px",
         bg: "accent.errorSoft",
         color: "accent.errorText",
-        fontSize: "12px",
         fontWeight: "600",
         _hover: { bg: "accent.errorHover" },
       },
       ghost: {
-        padding: "5px 8px",
-        borderRadius: "7px",
         bg: "transparent",
         color: "fg.subtle",
-        fontSize: "11.5px",
         fontWeight: "500",
         _hover: { color: "fg.primary", bg: "surface.subtleHover" },
+      },
+    },
+    size: {
+      md: {
+        height: "28px",
+        padding: "0 12px",
+        borderRadius: "8px",
+        fontSize: "12px",
+      },
+      sm: {
+        height: "26px",
+        padding: "0 10px",
+        borderRadius: "7px",
+        fontSize: "11.5px",
+      },
+      icon: {
+        width: "26px",
+        height: "26px",
+        padding: "0",
+        borderRadius: "7px",
       },
     },
   },
   defaultVariants: {
     variant: "tonal",
+    size: "md",
   },
 });
 
 const numberStepperBtnClass = css({
-  width: "24px",
-  height: "26px",
+  width: "26px",
+  height: "28px",
   border: "none",
   bg: "transparent",
   color: "fg.muted",
@@ -100,7 +122,7 @@ export function TabContainer(props: { children: JSX.Element }) {
       class={css({
         display: "flex",
         flexDirection: "column",
-        gap: "24px",
+        gap: "22px",
       })}
     >
       {props.children}
@@ -116,6 +138,7 @@ export function TabHeader(props: { title: string; action?: JSX.Element }) {
         alignItems: "center",
         justifyContent: "space-between",
         gap: "12px",
+        minHeight: "32px",
       })}
     >
       <h1
@@ -130,44 +153,6 @@ export function TabHeader(props: { title: string; action?: JSX.Element }) {
       </h1>
       {props.action}
     </div>
-  );
-}
-
-export function NavIcon(props: { id: SettingsTabId }) {
-  return (
-    <svg
-      width="15"
-      height="15"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.8"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      aria-hidden="true"
-      class={css({ flexShrink: 0, opacity: 0.85 })}
-    >
-      <Switch>
-        <Match when={props.id === "general"}>
-          <line x1="4" y1="7" x2="20" y2="7" />
-          <circle cx="9" cy="7" r="2" fill="currentColor" stroke="none" />
-          <line x1="4" y1="17" x2="20" y2="17" />
-          <circle cx="15" cy="17" r="2" fill="currentColor" stroke="none" />
-        </Match>
-        <Match when={props.id === "ai"}>
-          <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z" />
-        </Match>
-        <Match when={props.id === "models"}>
-          <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
-          <path d="m3.3 7 8.7 5 8.7-5" />
-          <path d="M12 22V12" />
-        </Match>
-        <Match when={props.id === "permissions"}>
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-          <path d="m9 12 2 2 4-4" />
-        </Match>
-      </Switch>
-    </svg>
   );
 }
 
@@ -191,6 +176,7 @@ export function SectionGroup(props: {
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            minHeight: "22px",
             padding: "0 4px",
           })}
         >
@@ -215,6 +201,9 @@ export function SectionGroup(props: {
         class={css({
           borderRadius: "card",
           bg: "surface.card",
+          borderWidth: "1px",
+          borderStyle: "solid",
+          borderColor: "surface.cardBorder",
           overflow: "hidden",
         })}
       >
@@ -240,8 +229,8 @@ export function SectionGroup(props: {
 
 export function RowDivider() {
   return (
-    <div
-      aria-hidden="true"
+    <Separator
+      decorative
       class={css({
         height: "1px",
         margin: "0 16px",
@@ -264,8 +253,8 @@ export function SettingRow(props: {
         alignItems: "center",
         justifyContent: "space-between",
         gap: "16px",
-        padding: "12px 16px",
-        minHeight: "52px",
+        padding: "13px 16px",
+        minHeight: "54px",
       })}
       style={{ opacity: props.disabled ? 0.45 : 1 }}
     >
@@ -367,6 +356,7 @@ export function NumberStepper(props: {
   min: number;
   max: number;
   step: number;
+  disabled?: boolean;
   onCommit: (value: number) => void;
 }) {
   const [draft, setDraft] = createSignal<number | null>(props.value);
@@ -383,6 +373,7 @@ export function NumberStepper(props: {
       min={props.min}
       max={props.max}
       step={props.step}
+      disabled={props.disabled}
       onValueChange={(val) => setDraft(val)}
       onValueCommit={(val) => {
         if (val !== null) {
@@ -397,7 +388,11 @@ export function NumberStepper(props: {
         class={css({
           display: "inline-flex",
           alignItems: "center",
+          height: "28px",
           borderRadius: "8px",
+          borderWidth: "1px",
+          borderStyle: "solid",
+          borderColor: "surface.cardBorder",
           bg: "surface.field",
           overflow: "hidden",
           _focusWithin: {
@@ -416,8 +411,9 @@ export function NumberStepper(props: {
         <NumberInputControl
           aria-label={props.label}
           class={css({
-            width: "48px",
-            padding: "4px 2px",
+            width: "46px",
+            height: "100%",
+            padding: "0 2px",
             bg: "transparent",
             border: "none",
             color: "fg.primary",
@@ -439,77 +435,201 @@ export function NumberStepper(props: {
   );
 }
 
-export function PromptEditorField(props: {
-  label: string;
+export function PromptAccordionItem(props: {
   value: string;
+  label: string;
+  description: string;
+  draft: string;
+  isDirty: boolean;
+  disabled?: boolean;
   onChange: (value: string) => void;
-  onReset: () => void | Promise<void>;
+  onSave: () => Promise<void>;
+  onDiscard: () => void;
+  onReset: () => Promise<void>;
 }) {
   return (
-    <Field
-      class={css({
-        padding: "12px 16px",
-        display: "flex",
-        flexDirection: "column",
-        gap: "8px",
-      })}
-    >
-      <div
-        class={css({
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-        })}
-      >
-        <FieldLabel
+    <AccordionItem value={props.value} disabled={props.disabled}>
+      <AccordionHeader class={css({ margin: 0 })}>
+        <AccordionTrigger
           class={css({
-            fontSize: "12.5px",
-            fontWeight: "500",
+            width: "100%",
+            padding: "13px 16px",
+            minHeight: "54px",
+            border: "none",
+            bg: "transparent",
             color: "fg.primary",
+            textAlign: "left",
+            cursor: "pointer",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+            transition: "background-color 120ms ease, opacity 120ms ease",
+            _hover: { bg: "surface.subtleHover" },
+            _disabled: { opacity: 0.45, cursor: "not-allowed" },
+            _focusVisible: {
+              outline: "2px solid",
+              outlineColor: "accent.primaryText",
+              outlineOffset: "-2px",
+            },
+            "&[data-open] > svg": {
+              transform: "rotate(180deg)",
+            },
           })}
         >
-          {props.label}
-        </FieldLabel>
-        <Button
-          onClick={() => props.onReset()}
-          class={buttonRecipe({ variant: "ghost" })}
+          <div
+            class={css({
+              display: "flex",
+              flexDirection: "column",
+              gap: "2px",
+              minWidth: 0,
+            })}
+          >
+            <div
+              class={css({
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+              })}
+            >
+              <span
+                class={css({
+                  fontSize: "13px",
+                  fontWeight: "500",
+                  color: "fg.primary",
+                })}
+              >
+                {props.label}
+              </span>
+              <Show when={props.isDirty}>
+                <span class={statusBadgeRecipe({ tone: "warn" })}>未保存</span>
+              </Show>
+            </div>
+            <span
+              class={css({
+                fontSize: "11.5px",
+                lineHeight: "1.45",
+                color: "fg.subtle",
+              })}
+            >
+              {props.description}
+            </span>
+          </div>
+          <ChevronDownIcon
+            size={15}
+            class={css({
+              color: "fg.subtle",
+              transition: "transform 160ms ease",
+            })}
+          />
+        </AccordionTrigger>
+      </AccordionHeader>
+
+      <AccordionPanel keepMounted>
+        <Field
+          class={css({
+            padding: "2px 16px 16px",
+            display: "flex",
+            flexDirection: "column",
+            gap: "10px",
+          })}
         >
-          戻す
-        </Button>
-      </div>
-      <Textarea
-        rows={4}
-        value={props.value}
-        onValueChange={(val) => props.onChange(val)}
-        class={css({
-          width: "100%",
-          padding: "10px 12px",
-          borderRadius: "9px",
-          bg: "surface.field",
-          border: "none",
-          color: "fg.primary",
-          fontSize: "11.5px",
-          lineHeight: "1.55",
-          fontFamily: "mono",
-          resize: "vertical",
-          userSelect: "text",
-          outline: "none",
-          _focusVisible: {
-            outline: "2px solid",
-            outlineColor: "accent.primaryText",
-            outlineOffset: "1px",
-          },
-        })}
-      />
-    </Field>
+          <FieldLabel
+            class={css({
+              position: "absolute",
+              width: "1px",
+              height: "1px",
+              overflow: "hidden",
+              clipPath: "inset(50%)",
+              whiteSpace: "nowrap",
+            })}
+          >
+            {props.label}
+          </FieldLabel>
+          <Textarea
+            rows={5}
+            disabled={props.disabled}
+            value={props.draft}
+            onValueChange={(val) => props.onChange(val)}
+            class={css({
+              display: "block",
+              width: "100%",
+              padding: "10px 12px",
+              borderRadius: "9px",
+              borderWidth: "1px",
+              borderStyle: "solid",
+              borderColor: "surface.cardBorder",
+              bg: "surface.field",
+              color: "fg.primary",
+              fontSize: "11.5px",
+              lineHeight: "1.6",
+              fontFamily: "mono",
+              resize: "vertical",
+              userSelect: "text",
+              outline: "none",
+              _focusVisible: {
+                borderColor: "accent.primaryText",
+                outline: "2px solid",
+                outlineColor: "accent.primarySoft",
+                outlineOffset: "0px",
+              },
+            })}
+          />
+          <div
+            class={css({
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+            })}
+          >
+            <Button
+              disabled={props.disabled}
+              onClick={() => props.onReset()}
+              class={buttonRecipe({ variant: "ghost", size: "sm" })}
+            >
+              <RotateCcwIcon size={12} />
+              <span>初期値に戻す</span>
+            </Button>
+            <div
+              class={css({
+                display: "flex",
+                alignItems: "center",
+                gap: "6px",
+              })}
+            >
+              <Button
+                disabled={props.disabled || !props.isDirty}
+                onClick={() => props.onDiscard()}
+                class={buttonRecipe({ variant: "ghost", size: "sm" })}
+              >
+                破棄
+              </Button>
+              <Button
+                disabled={props.disabled || !props.isDirty}
+                onClick={() => props.onSave()}
+                class={buttonRecipe({ variant: "primary", size: "sm" })}
+              >
+                <CheckIcon size={12} />
+                <span>保存</span>
+              </Button>
+            </div>
+          </div>
+        </Field>
+      </AccordionPanel>
+    </AccordionItem>
   );
 }
 
 export const statusBadgeRecipe = cva({
   base: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "4px",
     fontSize: "11px",
     fontWeight: "600",
-    padding: "3px 9px",
+    lineHeight: "1",
+    padding: "4px 9px",
     borderRadius: "pill",
     whiteSpace: "nowrap",
   },
@@ -522,6 +642,10 @@ export const statusBadgeRecipe = cva({
       success: {
         bg: "accent.successSoft",
         color: "accent.successText",
+      },
+      warn: {
+        bg: "accent.warnSoft",
+        color: "accent.warnText",
       },
       error: {
         bg: "accent.errorSoft",

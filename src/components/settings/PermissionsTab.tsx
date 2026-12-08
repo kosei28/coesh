@@ -1,6 +1,7 @@
 import { Button } from "@ui-sdk/solid/button";
 import { For, Show } from "solid-js";
 import { PERMISSION_ROWS } from "./constants.ts";
+import { ExternalLinkIcon, RefreshCwIcon } from "./icons.tsx";
 import {
   buttonRecipe,
   PermissionBadge,
@@ -20,16 +21,17 @@ export function PermissionsTab(props: { ctrl: SettingsController }) {
         action={
           <Button
             onClick={() => props.ctrl.handleRefreshPermissions()}
-            class={buttonRecipe({ variant: "tonal" })}
+            class={buttonRecipe({ variant: "tonal", size: "md" })}
           >
-            再確認
+            <RefreshCwIcon size={12} />
+            <span>再確認</span>
           </Button>
         }
       />
 
       <SectionGroup
-        title="macOS プライバシー設定"
-        caption="システム設定で権限をオンにした直後は、macOS の仕様により coesh の再起動が必要になる場合があります。"
+        title="macOS の権限"
+        caption="権限を許可した直後は、反映のために coesh の再起動が必要な場合があります。"
       >
         <For each={PERMISSION_ROWS}>
           {(row, index) => (
@@ -49,9 +51,10 @@ export function PermissionsTab(props: { ctrl: SettingsController }) {
                       onClick={() =>
                         props.ctrl.handleOpenPermissionSettings(row.section)
                       }
-                      class={buttonRecipe({ variant: "tonal" })}
+                      class={buttonRecipe({ variant: "tonal", size: "sm" })}
                     >
-                      開く
+                      <span>開く</span>
+                      <ExternalLinkIcon size={11} />
                     </Button>
                   </>
                 }

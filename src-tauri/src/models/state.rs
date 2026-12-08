@@ -1,6 +1,6 @@
 use crate::config::{models_base_dir, AsrConfig, LlmConfig};
 use crate::models::catalog::{
-    asr_model_spec, llm_model_spec, resolved_asr_repo, uses_embedded_asr, uses_embedded_llm,
+    asr_model_spec, llm_model_spec, needs_embedded_llm, resolved_asr_repo, uses_embedded_asr,
     ModelKind, ASR_MODEL_SPECS, LLM_MODEL_SPECS,
 };
 use crate::models::storage::{
@@ -154,58 +154,56 @@ pub(crate) fn build_setup_state_in(
     let mut models = Vec::new();
     let mut total_disk_bytes = 0u64;
 
-    if uses_embedded_asr(asr_cfg) {
-        let active_asr = asr_model_spec(asr_cfg);
-        for &spec in ASR_MODEL_SPECS {
-            let is_active = spec.id == active_asr.id;
-            let disk_ready = is_asr_spec_ready_in(base_dir, spec, asr_cfg);
-            let (disk_done, disk_total) = asr_spec_disk_bytes_in(base_dir, spec, asr_cfg, disk_ready);
-            total_disk_bytes = total_disk_bytes.saturating_add(disk_done);
+    let active_asr = asr_model_spec(asr_cfg);
+    let embedded_asr = uses_embedded_asr(asr_cfg);
+    for &spec in ASR_MODEL_SPECS {
+        let is_active = embedded_asr && spec.id == active_asr.id;
+        let disk_ready = is_asr_spec_ready_in(base_dir, spec, asr_cfg);
+        let (disk_done, disk_total) = asr_spec_disk_bytes_in(base_dir, spec, asr_cfg, disk_ready);
+        total_disk_bytes = total_disk_bytes.saturating_add(disk_done);
 
-            models.push(project_catalog_item(
-                ItemMeta {
-                    id: spec.id,
-                    kind: ModelKind::Asr,
-                    model_key: spec.model_key,
-                    name: spec.display_name,
-                    spec_label: spec.spec_label,
-                    description: spec.description,
-                    repo: resolved_asr_repo(spec, asr_cfg),
-                    is_active,
-                    disk_ready,
-                    disk_done,
-                    disk_total,
-                },
-                runtime.get(spec.id),
-            ));
-        }
+        models.push(project_catalog_item(
+            ItemMeta {
+                id: spec.id,
+                kind: ModelKind::Asr,
+                model_key: spec.model_key,
+                name: spec.display_name,
+                spec_label: spec.spec_label,
+                description: spec.description,
+                repo: resolved_asr_repo(spec, asr_cfg),
+                is_active,
+                disk_ready,
+                disk_done,
+                disk_total,
+            },
+            runtime.get(spec.id),
+        ));
     }
 
-    if uses_embedded_llm(llm_cfg) {
-        let active_llm = llm_model_spec(llm_cfg);
-        for &spec in LLM_MODEL_SPECS {
-            let is_active = spec.id == active_llm.id;
-            let disk_ready = is_llm_spec_ready_in(base_dir, spec, llm_cfg);
-            let (disk_done, disk_total) = llm_spec_disk_bytes_in(base_dir, spec, llm_cfg, disk_ready);
-            total_disk_bytes = total_disk_bytes.saturating_add(disk_done);
+    let active_llm = llm_model_spec(llm_cfg);
+    let embedded_llm_needed = needs_embedded_llm(llm_cfg);
+    for &spec in LLM_MODEL_SPECS {
+        let is_active = embedded_llm_needed && spec.id == active_llm.id;
+        let disk_ready = is_llm_spec_ready_in(base_dir, spec, llm_cfg);
+        let (disk_done, disk_total) = llm_spec_disk_bytes_in(base_dir, spec, llm_cfg, disk_ready);
+        total_disk_bytes = total_disk_bytes.saturating_add(disk_done);
 
-            models.push(project_catalog_item(
-                ItemMeta {
-                    id: spec.id,
-                    kind: ModelKind::Llm,
-                    model_key: spec.model_key,
-                    name: spec.display_name,
-                    spec_label: spec.spec_label,
-                    description: spec.description,
-                    repo: spec.repo,
-                    is_active,
-                    disk_ready,
-                    disk_done,
-                    disk_total,
-                },
-                runtime.get(spec.id),
-            ));
-        }
+        models.push(project_catalog_item(
+            ItemMeta {
+                id: spec.id,
+                kind: ModelKind::Llm,
+                model_key: spec.model_key,
+                name: spec.display_name,
+                spec_label: spec.spec_label,
+                description: spec.description,
+                repo: spec.repo,
+                is_active,
+                disk_ready,
+                disk_done,
+                disk_total,
+            },
+            runtime.get(spec.id),
+        ));
     }
 
     let needs_download = models
@@ -323,17 +321,75 @@ mod tests {
         assert_eq!(b2_dl.speed_bps, 512);
         assert!(!b2_dl.can_delete);
 
-        // 3. External providers never require local model downloads.
+        // 3. Disabling both AI features marks local LLM inactive, deletable, and not required for download.
+        let ai_off = LlmConfig {
+            polish_dictation: false,
+            edit_enabled: false,
+            ..llm_cfg.clone()
+        };
+        let st_ai_off = build_setup_state_in(&root, &asr_cfg, &ai_off, &HashMap::new());
+        assert!(!st_ai_off.needs_download);
+        let gemma_off = st_ai_off
+            .models
+            .iter()
+            .find(|m| m.id == GEMMA_4_E4B_SPEC.id)
+            .unwrap();
+        assert!(!gemma_off.is_active);
+        assert!(gemma_off.can_delete);
+
+        // 4. Mixed mode: polish on external API while edit still uses embedded LLM -> local LLM remains active.
+        let mixed_llm = LlmConfig {
+            polish_model: Some(crate::config::LlmModelBinding {
+                provider: "openai_compatible".to_string(),
+                model: "gpt-4o-mini".to_string(),
+                endpoint: "https://api.openai.com".to_string(),
+                api_key: None,
+                external_model_id: Some("ext-1".to_string()),
+            }),
+            ..llm_cfg.clone()
+        };
+        let st_mixed = build_setup_state_in(&root, &asr_cfg, &mixed_llm, &HashMap::new());
+        let gemma_mixed = st_mixed
+            .models
+            .iter()
+            .find(|m| m.id == GEMMA_4_E4B_SPEC.id)
+            .unwrap();
+        assert!(gemma_mixed.is_active);
+        assert!(!gemma_mixed.can_delete);
+
+        // 5. External providers never require local model downloads, while still reporting local disk bytes.
         let ext_asr = AsrConfig {
             provider: "openai_compatible".to_string(),
+            endpoint: "https://api.openai.com".to_string(),
+            model: "whisper-1".to_string(),
             ..asr_cfg
         };
         let ext_llm = LlmConfig {
             provider: "openai_compatible".to_string(),
+            endpoint: "https://api.openai.com".to_string(),
+            model: "gpt-4o-mini".to_string(),
             ..llm_cfg
         };
         let st_ext = build_setup_state_in(&root, &ext_asr, &ext_llm, &HashMap::new());
         assert!(!st_ext.needs_download);
+        assert!(st_ext.total_disk_bytes > 0);
+        assert!(st_ext.models.iter().all(|m| !m.is_active));
+
+        // 5. External providers require non-empty endpoint and model to be considered ready.
+        assert!(crate::models::is_asr_model_ready(&ext_asr));
+        assert!(crate::models::is_llm_model_ready(&ext_llm));
+        assert!(!crate::models::is_llm_model_ready(&LlmConfig {
+            provider: "openai_compatible".to_string(),
+            endpoint: String::new(),
+            model: "gpt-4o-mini".to_string(),
+            ..LlmConfig::default()
+        }));
+        assert!(!crate::models::is_asr_model_ready(&AsrConfig {
+            provider: "openai_compatible".to_string(),
+            endpoint: "https://api.openai.com".to_string(),
+            model: String::new(),
+            ..AsrConfig::default()
+        }));
 
         let _ = fs::remove_dir_all(&root);
     }

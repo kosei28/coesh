@@ -1,3 +1,12 @@
+import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@ui-sdk/solid/alert-dialog";
 import { Button } from "@ui-sdk/solid/button";
 import {
   Progress,
@@ -5,7 +14,7 @@ import {
   ProgressTrack,
 } from "@ui-sdk/solid/progress";
 import { Show } from "solid-js";
-import { css } from "../../../styled-system/css";
+import { css, cva } from "../../../styled-system/css";
 import { token } from "../../../styled-system/tokens";
 import {
   formatBytes,
@@ -13,23 +22,50 @@ import {
   shortModelSizeTag,
 } from "../../lib/format.ts";
 import type { ModelCatalogItem } from "../../types/index.ts";
+import { CheckIcon, DownloadIcon, TrashIcon } from "./icons.tsx";
 import {
   buttonRecipe,
   RowDivider,
   statusBadgeRecipe,
 } from "./primitives.tsx";
 
+export const modelOriginBadgeRecipe = cva({
+  base: {
+    display: "inline-flex",
+    alignItems: "center",
+    fontSize: "10.5px",
+    fontWeight: "500",
+    lineHeight: "1",
+    padding: "3px 7px",
+    borderRadius: "pill",
+    borderWidth: "1px",
+    borderStyle: "solid",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+  },
+  variants: {
+    origin: {
+      local: {
+        bg: "surface.control",
+        borderColor: "transparent",
+        color: "fg.muted",
+      },
+      external: {
+        bg: "transparent",
+        borderColor: "surface.cardBorder",
+        color: "fg.muted",
+      },
+    },
+  },
+});
+
 interface ModelRowProps {
   item: ModelCatalogItem;
   showDivider: boolean;
-  isConfirmingDelete: boolean;
   isBusy: boolean;
-  onActivate: () => Promise<void>;
   onDownload: () => Promise<void>;
   onCancel: () => Promise<void>;
-  onRequestDelete: () => void;
-  onCancelDelete: () => void;
-  onConfirmDelete: (isPartial: boolean) => Promise<void>;
+  onDelete: (isPartial: boolean) => Promise<void>;
 }
 
 export function ModelRow(props: ModelRowProps) {
@@ -66,10 +102,10 @@ export function ModelRow(props: ModelRowProps) {
       </Show>
       <div
         class={css({
-          padding: "12px 16px",
+          padding: "13px 16px",
           display: "flex",
           flexDirection: "column",
-          gap: "8px",
+          gap: "10px",
         })}
       >
         <div
@@ -84,19 +120,34 @@ export function ModelRow(props: ModelRowProps) {
             class={css({
               display: "flex",
               flexDirection: "column",
-              gap: "2px",
+              gap: "3px",
               minWidth: 0,
             })}
           >
-            <span
+            <div
               class={css({
-                fontSize: "13px",
-                fontWeight: "500",
-                color: "fg.primary",
+                display: "flex",
+                alignItems: "center",
+                gap: "7px",
+                minWidth: 0,
               })}
             >
-              {props.item.name}
-            </span>
+              <span
+                class={css({
+                  fontSize: "13px",
+                  fontWeight: "500",
+                  color: "fg.primary",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                })}
+              >
+                {props.item.name}
+              </span>
+              <span class={modelOriginBadgeRecipe({ origin: "local" })}>
+                ローカル
+              </span>
+            </div>
             <span
               class={css({
                 fontSize: "11.5px",
@@ -119,7 +170,7 @@ export function ModelRow(props: ModelRowProps) {
             <Show when={isDownloading()}>
               <Button
                 onClick={props.onCancel}
-                class={buttonRecipe({ variant: "tonal" })}
+                class={buttonRecipe({ variant: "tonal", size: "sm" })}
               >
                 キャンセル
               </Button>
@@ -127,47 +178,121 @@ export function ModelRow(props: ModelRowProps) {
 
             <Show when={props.item.status === "ready" && props.item.isActive}>
               <span class={statusBadgeRecipe({ tone: "primary" })}>
-                使用中
+                <CheckIcon size={11} />
+                <span>使用中</span>
               </span>
             </Show>
 
             <Show when={props.item.status === "ready" && !props.item.isActive}>
-              <Show
-                when={props.isConfirmingDelete}
-                fallback={
-                  <>
-                    <Show when={props.item.canDelete}>
-                      <Button
-                        disabled={props.isBusy}
-                        onClick={props.onRequestDelete}
-                        class={buttonRecipe({ variant: "ghost" })}
-                      >
-                        削除
-                      </Button>
-                    </Show>
-                    <Button
-                      disabled={props.isBusy}
-                      onClick={props.onActivate}
-                      class={buttonRecipe({ variant: "tonal" })}
-                    >
-                      使う
-                    </Button>
-                  </>
-                }
+              <span
+                class={css({
+                  fontSize: "11.5px",
+                  color: "fg.subtle",
+                  padding: "0 4px",
+                })}
               >
-                <Button
-                  onClick={props.onCancelDelete}
-                  class={buttonRecipe({ variant: "ghost" })}
+                ダウンロード済み
+              </span>
+              <Show when={props.item.canDelete}>
+                <AlertDialog
+                  onOpenChange={(open, details) => {
+                    if (!open && details.returnValue === "confirm") {
+                      void props.onDelete(false);
+                    }
+                  }}
                 >
-                  キャンセル
-                </Button>
-                <Button
-                  disabled={props.isBusy}
-                  onClick={() => props.onConfirmDelete(false)}
-                  class={buttonRecipe({ variant: "danger" })}
-                >
-                  削除
-                </Button>
+                  <AlertDialogTrigger
+                    disabled={props.isBusy}
+                    aria-label={`${props.item.name}を削除`}
+                    class={buttonRecipe({ variant: "ghost", size: "icon" })}
+                  >
+                    <TrashIcon size={13} />
+                  </AlertDialogTrigger>
+                  <AlertDialogBackdrop
+                    class={css({
+                      position: "fixed",
+                      inset: 0,
+                      width: "auto",
+                      height: "auto",
+                      margin: 0,
+                      padding: 0,
+                      border: "none",
+                      bg: "surface.backdrop",
+                      backdropFilter: "blur(4px)",
+                    })}
+                  />
+                  <AlertDialogContent
+                    class={css({
+                      position: "fixed",
+                      inset: 0,
+                      margin: "auto",
+                      width: "340px",
+                      maxWidth: "calc(100vw - 32px)",
+                      height: "fit-content",
+                      padding: "18px 20px 16px",
+                      borderRadius: "card",
+                      bg: "surface.popover",
+                      borderWidth: "1px",
+                      borderStyle: "solid",
+                      borderColor: "surface.hudBorder",
+                      boxShadow: "0 20px 48px rgba(0, 0, 0, 0.56)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "14px",
+                      outline: "none",
+                    })}
+                  >
+                    <div
+                      class={css({
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "6px",
+                      })}
+                    >
+                      <AlertDialogTitle
+                        class={css({
+                          fontSize: "14px",
+                          fontWeight: "600",
+                          color: "fg.primary",
+                          margin: 0,
+                        })}
+                      >
+                        モデルを削除しますか？
+                      </AlertDialogTitle>
+                      <AlertDialogDescription
+                        class={css({
+                          fontSize: "12px",
+                          lineHeight: "1.55",
+                          color: "fg.muted",
+                          margin: 0,
+                        })}
+                      >
+                        {props.item.name}（{formatBytes(props.item.totalBytes)}
+                        ）をローカルから削除します。必要になればいつでも再ダウンロードできます。
+                      </AlertDialogDescription>
+                    </div>
+                    <div
+                      class={css({
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "flex-end",
+                        gap: "8px",
+                      })}
+                    >
+                      <AlertDialogClose
+                        class={buttonRecipe({ variant: "tonal", size: "sm" })}
+                      >
+                        キャンセル
+                      </AlertDialogClose>
+                      <AlertDialogClose
+                        value="confirm"
+                        class={buttonRecipe({ variant: "danger", size: "sm" })}
+                      >
+                        削除する
+                      </AlertDialogClose>
+                    </div>
+                  </AlertDialogContent>
+                </AlertDialog>
               </Show>
             </Show>
 
@@ -175,8 +300,8 @@ export function ModelRow(props: ModelRowProps) {
               <Show when={hasPartial() && props.item.canDelete}>
                 <Button
                   disabled={props.isBusy}
-                  onClick={() => props.onConfirmDelete(true)}
-                  class={buttonRecipe({ variant: "ghost" })}
+                  onClick={() => props.onDelete(true)}
+                  class={buttonRecipe({ variant: "ghost", size: "sm" })}
                 >
                   破棄
                 </Button>
@@ -186,11 +311,15 @@ export function ModelRow(props: ModelRowProps) {
                 onClick={props.onDownload}
                 class={buttonRecipe({
                   variant: props.item.isActive ? "primary" : "tonal",
+                  size: "sm",
                 })}
               >
-                {hasPartial() || props.item.status === "error"
-                  ? "再開"
-                  : "ダウンロード"}
+                <DownloadIcon size={12} />
+                <span>
+                  {hasPartial() || props.item.status === "error"
+                    ? "再開"
+                    : "ダウンロード"}
+                </span>
               </Button>
             </Show>
           </div>
@@ -234,7 +363,7 @@ export function ModelRow(props: ModelRowProps) {
           <div
             role="alert"
             class={css({
-              padding: "7px 10px",
+              padding: "8px 11px",
               borderRadius: "8px",
               bg: "accent.errorSoft",
               color: "accent.error",

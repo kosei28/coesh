@@ -170,7 +170,7 @@ export function VoiceHud(props: VoiceHudProps) {
             backdropFilter: "blur(28px) saturate(180%)",
             boxShadow:
               "0 14px 30px -6px rgba(0, 0, 0, 0.36), 0 4px 10px -2px rgba(0, 0, 0, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.10)",
-            padding: "13px 16px",
+            padding: "14px 16px",
             display: "flex",
             flexDirection: "column",
             gap: "9px",

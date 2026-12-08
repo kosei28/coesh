@@ -37,7 +37,11 @@ import {
 import {
   INITIAL_SETUP_STATE,
   type AppConfig,
+  type AsrConfig,
+  type ExternalModelConfig,
+  type ExternalModelKind,
   type LlmConfig,
+  type LlmModelBinding,
   type ModelCatalogItem,
   type PermissionSection,
   type PermissionStatus,
@@ -46,6 +50,21 @@ import {
   type ShortcutConfig,
   type ShortcutTarget,
 } from "../../types/index.ts";
+
+export interface ExternalModelInput {
+  id?: string;
+  kind: ExternalModelKind;
+  name: string;
+  endpoint: string;
+  model: string;
+  apiKey: string;
+}
+
+export type LlmTaskMode = "polish" | "edit";
+
+function createExternalModelId(): string {
+  return `ext-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
 
 function hasMissingPermissions(perms: PermissionStatus): boolean {
   return !perms.accessibility || !perms.input_monitoring || !perms.microphone;
@@ -65,6 +84,61 @@ function defaultShortcutFor(target: ShortcutTarget): ShortcutConfig {
   if (target === "push_to_talk") return DEFAULT_PTT_SHORTCUT;
   if (target === "confirm") return DEFAULT_CONFIRM_SHORTCUT;
   return DEFAULT_CANCEL_SHORTCUT;
+}
+
+function resolvedLlmBinding(
+  llm: LlmConfig,
+  mode: LlmTaskMode,
+): LlmModelBinding {
+  const override = mode === "polish" ? llm.polish_model : llm.edit_model;
+  if (override) return override;
+  return {
+    provider: llm.provider,
+    model: llm.model,
+    endpoint: llm.endpoint,
+    api_key: llm.api_key,
+    external_model_id: llm.external_model_id,
+  };
+}
+
+function matchesExternalAsr(
+  asr: AsrConfig,
+  ext: ExternalModelConfig,
+): boolean {
+  if (ext.kind !== "asr" || asr.provider !== "openai_compatible") return false;
+  if (asr.external_model_id) return asr.external_model_id === ext.id;
+  return (
+    asr.endpoint.trim() === ext.endpoint.trim() &&
+    asr.model.trim() === ext.model.trim()
+  );
+}
+
+function matchesExternalLlmBinding(
+  binding: LlmModelBinding,
+  ext: ExternalModelConfig,
+): boolean {
+  if (ext.kind !== "llm" || binding.provider !== "openai_compatible") {
+    return false;
+  }
+  if (binding.external_model_id) return binding.external_model_id === ext.id;
+  return (
+    binding.endpoint.trim() === ext.endpoint.trim() &&
+    binding.model.trim() === ext.model.trim()
+  );
+}
+
+function syncBindingWithExternal(
+  binding: LlmModelBinding | null,
+  ext: ExternalModelConfig,
+): LlmModelBinding | null {
+  if (!binding || !matchesExternalLlmBinding(binding, ext)) return binding;
+  return {
+    ...binding,
+    external_model_id: ext.id,
+    endpoint: ext.endpoint,
+    model: ext.model,
+    api_key: ext.api_key,
+  };
 }
 
 export function useSettingsController() {
@@ -87,9 +161,6 @@ export function useSettingsController() {
   const [polishPromptDraft, setPolishPromptDraft] = createSignal("");
   const [capturingTarget, setCapturingTarget] =
     createSignal<ShortcutTarget | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = createSignal<string | null>(
-    null,
-  );
   const [busyModelId, setBusyModelId] = createSignal<string | null>(null);
 
   let feedbackTimer: number | undefined;
@@ -106,7 +177,7 @@ export function useSettingsController() {
     }, 2000);
   };
 
-  const syncDraftsFromConfig = (cfg: AppConfig) => {
+  const syncPromptDraftsFromConfig = (cfg: AppConfig) => {
     setEditPromptDraft(cfg.llm.edit_system_prompt);
     setPolishPromptDraft(cfg.llm.polish_system_prompt);
   };
@@ -131,6 +202,12 @@ export function useSettingsController() {
     }
   };
 
+  const updateAsr = (patch: Partial<AsrConfig>, feedback?: string) =>
+    persistConfig(
+      (prev) => ({ ...prev, asr: { ...prev.asr, ...patch } }),
+      feedback,
+    );
+
   const updateLlm = (patch: Partial<LlmConfig>, feedback?: string) =>
     persistConfig(
       (prev) => ({ ...prev, llm: { ...prev.llm, ...patch } }),
@@ -148,7 +225,6 @@ export function useSettingsController() {
 
   const selectTab = (next: SettingsTabId) => {
     userPickedTab = true;
-    setConfirmDeleteId(null);
     if (capturingTarget() !== null) {
       void handleCancelCapture();
     }
@@ -249,7 +325,7 @@ export function useSettingsController() {
       .then(([cfg, st, sys]) => {
         if (!active) return;
         setConfig(cfg);
-        syncDraftsFromConfig(cfg);
+        syncPromptDraftsFromConfig(cfg);
         applySetupState(st);
         setPermissions(sys.permissions);
 
@@ -306,23 +382,304 @@ export function useSettingsController() {
     () => setup.models.filter((m) => m.kind === "llm"),
     [],
   );
-  const modelGroups = [
-    { id: "asr", title: "音声認識", models: asrModels },
-    { id: "llm", title: "AI", models: llmModels },
-  ];
+
+  const externalModels = createMemo<ExternalModelConfig[]>(
+    () => config()?.external_models ?? [],
+  );
+  const externalAsrModels = createMemo<ExternalModelConfig[]>(() =>
+    externalModels().filter((m) => m.kind === "asr"),
+  );
+  const externalLlmModels = createMemo<ExternalModelConfig[]>(() =>
+    externalModels().filter((m) => m.kind === "llm"),
+  );
+
+  const isExternalModelActive = (ext: ExternalModelConfig): boolean => {
+    const cfg = config();
+    if (!cfg) return false;
+    if (ext.kind === "asr") {
+      return matchesExternalAsr(cfg.asr, ext);
+    }
+    const usedByPolish =
+      cfg.llm.polish_dictation &&
+      matchesExternalLlmBinding(resolvedLlmBinding(cfg.llm, "polish"), ext);
+    const usedByEdit =
+      cfg.llm.edit_enabled &&
+      matchesExternalLlmBinding(resolvedLlmBinding(cfg.llm, "edit"), ext);
+    return usedByPolish || usedByEdit;
+  };
+
+  const selectedAsrModelValue = createMemo<string>(() => {
+    const cfg = config();
+    if (!cfg) return "";
+    if (cfg.asr.provider === "openai_compatible") {
+      const matched = externalAsrModels().find((m) =>
+        matchesExternalAsr(cfg.asr, m),
+      );
+      return matched ? `ext:${matched.id}` : "";
+    }
+    const matched =
+      asrModels.find((m) => m.isActive) ??
+      asrModels.find((m) => m.modelKey === cfg.asr.model) ??
+      asrModels[0];
+    return matched ? `local:${matched.id}` : "";
+  });
+
+  const selectedLlmValueFor = (mode: LlmTaskMode): string => {
+    const cfg = config();
+    if (!cfg) return "";
+    const binding = resolvedLlmBinding(cfg.llm, mode);
+    if (binding.provider === "openai_compatible") {
+      const matched = externalLlmModels().find((m) =>
+        matchesExternalLlmBinding(binding, m),
+      );
+      return matched ? `ext:${matched.id}` : "";
+    }
+    const matched =
+      llmModels.find((m) => m.modelKey === binding.model) ?? llmModels[0];
+    return matched ? `local:${matched.id}` : "";
+  };
+
+  const selectedPolishModelValue = createMemo(() =>
+    selectedLlmValueFor("polish"),
+  );
+  const selectedEditModelValue = createMemo(() => selectedLlmValueFor("edit"));
+
+  const isLlmModeReady = (mode: LlmTaskMode): boolean => {
+    const cfg = config();
+    if (!cfg) return false;
+    const binding = resolvedLlmBinding(cfg.llm, mode);
+    if (binding.provider === "openai_compatible") {
+      return (
+        binding.endpoint.trim().length > 0 && binding.model.trim().length > 0
+      );
+    }
+    const matched =
+      llmModels.find((m) => m.modelKey === binding.model) ?? llmModels[0];
+    return matched ? matched.status === "ready" : false;
+  };
+
+  const polishModelReady = createMemo(() => isLlmModeReady("polish"));
+  const editModelReady = createMemo(() => isLlmModeReady("edit"));
+
+  const hasAnyAvailableLlm = createMemo(
+    () =>
+      llmModels.some((m) => m.status === "ready") ||
+      externalLlmModels().length > 0,
+  );
 
   const permissionsMissing = createMemo(() =>
     hasMissingPermissions(permissions()),
   );
 
-  const promptsDirty = createMemo(() => {
+  const editPromptDirty = createMemo(() => {
     const cfg = config();
-    if (!cfg) return false;
-    return (
-      editPromptDraft() !== cfg.llm.edit_system_prompt ||
-      polishPromptDraft() !== cfg.llm.polish_system_prompt
-    );
+    return cfg !== null && editPromptDraft() !== cfg.llm.edit_system_prompt;
   });
+
+  const polishPromptDirty = createMemo(() => {
+    const cfg = config();
+    return cfg !== null && polishPromptDraft() !== cfg.llm.polish_system_prompt;
+  });
+
+  const refreshSetupStateBestEffort = async () => {
+    try {
+      applySetupState(await fetchSetupState());
+    } catch {
+      // Setup event listener also pushes updates.
+    }
+  };
+
+  const handleActivateLocalAsrModel = async (modelId: string) => {
+    setErrorBanner(null);
+    setBusyModelId(modelId);
+    try {
+      const saved = await activateModel(modelId);
+      setConfig(saved);
+      await refreshSetupStateBestEffort();
+      flashSaved("音声認識モデルを切り替えました");
+    } catch (err) {
+      setErrorBanner(`モデルの切り替えに失敗しました: ${String(err)}`);
+    } finally {
+      setBusyModelId(null);
+    }
+  };
+
+  const handleSelectAsrModel = async (value: string) => {
+    if (!value || value === selectedAsrModelValue()) return;
+    if (value.startsWith("local:")) {
+      await handleActivateLocalAsrModel(value.slice("local:".length));
+      return;
+    }
+    if (value.startsWith("ext:")) {
+      const id = value.slice("ext:".length);
+      const ext = externalAsrModels().find((m) => m.id === id);
+      if (!ext) return;
+      const saved = await updateAsr(
+        {
+          provider: "openai_compatible",
+          external_model_id: ext.id,
+          endpoint: ext.endpoint,
+          model: ext.model,
+          api_key: ext.api_key,
+        },
+        "音声認識モデルを切り替えました",
+      );
+      if (saved) await refreshSetupStateBestEffort();
+    }
+  };
+
+  const handleSelectLlmModel = async (mode: LlmTaskMode, value: string) => {
+    const current =
+      mode === "polish" ? selectedPolishModelValue() : selectedEditModelValue();
+    if (!value || value === current) return;
+
+    let binding: LlmModelBinding | null = null;
+    if (value.startsWith("local:")) {
+      const id = value.slice("local:".length);
+      const local = llmModels.find((m) => m.id === id);
+      if (!local || local.status !== "ready") return;
+      binding = {
+        provider: "embedded_llama_cpp",
+        model: local.modelKey,
+        endpoint: "",
+        api_key: null,
+        external_model_id: null,
+      };
+    } else if (value.startsWith("ext:")) {
+      const id = value.slice("ext:".length);
+      const ext = externalLlmModels().find((m) => m.id === id);
+      if (!ext) return;
+      binding = {
+        provider: "openai_compatible",
+        model: ext.model,
+        endpoint: ext.endpoint,
+        api_key: ext.api_key,
+        external_model_id: ext.id,
+      };
+    }
+    if (!binding) return;
+
+    const patch =
+      mode === "polish" ? { polish_model: binding } : { edit_model: binding };
+    const saved = await updateLlm(patch, "LLM モデルを切り替えました");
+    if (saved) await refreshSetupStateBestEffort();
+  };
+
+  const handleSaveExternalModel = async (
+    input: ExternalModelInput,
+  ): Promise<boolean> => {
+    const endpoint = input.endpoint.trim();
+    const model = input.model.trim();
+    if (!endpoint || !model) {
+      setErrorBanner("エンドポイントとモデル名を入力してください");
+      return false;
+    }
+    const name = input.name.trim() || model;
+    const apiKey = input.apiKey.trim() ? input.apiKey.trim() : null;
+    const isEdit = Boolean(input.id);
+    const id = input.id ?? createExternalModelId();
+    const entry: ExternalModelConfig = {
+      id,
+      kind: input.kind,
+      name,
+      endpoint,
+      model,
+      api_key: apiKey,
+    };
+
+    const saved = await persistConfig(
+      (prev) => {
+        const list = prev.external_models ?? [];
+        const nextList = isEdit
+          ? list.map((item) => (item.id === id ? entry : item))
+          : [...list, entry];
+        let nextAsr = prev.asr;
+        let nextLlm = prev.llm;
+        if (
+          isEdit &&
+          entry.kind === "asr" &&
+          matchesExternalAsr(prev.asr, entry)
+        ) {
+          nextAsr = {
+            ...prev.asr,
+            external_model_id: entry.id,
+            endpoint: entry.endpoint,
+            model: entry.model,
+            api_key: entry.api_key,
+          };
+        }
+        if (isEdit && entry.kind === "llm") {
+          const topBinding: LlmModelBinding = {
+            provider: prev.llm.provider,
+            model: prev.llm.model,
+            endpoint: prev.llm.endpoint,
+            api_key: prev.llm.api_key,
+            external_model_id: prev.llm.external_model_id,
+          };
+          const syncedTop = syncBindingWithExternal(topBinding, entry);
+          nextLlm = {
+            ...prev.llm,
+            ...(syncedTop && syncedTop !== topBinding
+              ? {
+                  external_model_id: syncedTop.external_model_id,
+                  endpoint: syncedTop.endpoint,
+                  model: syncedTop.model,
+                  api_key: syncedTop.api_key,
+                }
+              : {}),
+            polish_model: syncBindingWithExternal(prev.llm.polish_model, entry),
+            edit_model: syncBindingWithExternal(prev.llm.edit_model, entry),
+          };
+        }
+        return {
+          ...prev,
+          asr: nextAsr,
+          llm: nextLlm,
+          external_models: nextList,
+        };
+      },
+      isEdit
+        ? "外部 API モデルを更新しました"
+        : "外部 API モデルを追加しました",
+    );
+
+    if (saved) await refreshSetupStateBestEffort();
+    return saved !== null;
+  };
+
+  const handleDeleteExternalModel = async (id: string) => {
+    const target = externalModels().find((m) => m.id === id);
+    if (!target) return;
+    if (isExternalModelActive(target)) {
+      setErrorBanner(
+        "使用中のモデルは削除できません。先に別のモデルへ切り替えてください。",
+      );
+      return;
+    }
+    const saved = await persistConfig((prev) => {
+      const nextLlm: LlmConfig = {
+        ...prev.llm,
+        polish_model:
+          prev.llm.polish_model &&
+          matchesExternalLlmBinding(prev.llm.polish_model, target)
+            ? null
+            : prev.llm.polish_model,
+        edit_model:
+          prev.llm.edit_model &&
+          matchesExternalLlmBinding(prev.llm.edit_model, target)
+            ? null
+            : prev.llm.edit_model,
+      };
+      return {
+        ...prev,
+        llm: nextLlm,
+        external_models: (prev.external_models ?? []).filter(
+          (m) => m.id !== id,
+        ),
+      };
+    }, "外部 API モデルを削除しました");
+    if (saved) await refreshSetupStateBestEffort();
+  };
 
   const handleStartCapture = async (target: ShortcutTarget) => {
     setErrorBanner(null);
@@ -348,7 +705,6 @@ export function useSettingsController() {
 
   const handleDownloadRequired = async () => {
     setErrorBanner(null);
-    setConfirmDeleteId(null);
     try {
       applySetupState(await startModelDownload());
     } catch (err) {
@@ -358,7 +714,6 @@ export function useSettingsController() {
 
   const handleDownloadModel = async (modelId: string) => {
     setErrorBanner(null);
-    setConfirmDeleteId(null);
     try {
       applySetupState(await downloadModel(modelId));
     } catch (err) {
@@ -378,7 +733,6 @@ export function useSettingsController() {
 
   const handleDeleteModel = async (modelId: string, isPartial: boolean) => {
     setErrorBanner(null);
-    setConfirmDeleteId(null);
     setBusyModelId(modelId);
     try {
       applySetupState(await deleteModel(modelId));
@@ -387,22 +741,6 @@ export function useSettingsController() {
       );
     } catch (err) {
       setErrorBanner(`削除に失敗しました: ${String(err)}`);
-    } finally {
-      setBusyModelId(null);
-    }
-  };
-
-  const handleActivateModel = async (modelId: string) => {
-    setErrorBanner(null);
-    setConfirmDeleteId(null);
-    setBusyModelId(modelId);
-    try {
-      const saved = await activateModel(modelId);
-      setConfig(saved);
-      applySetupState(await fetchSetupState());
-      flashSaved("使用モデルを切り替えました");
-    } catch (err) {
-      setErrorBanner(`モデルの切り替えに失敗しました: ${String(err)}`);
     } finally {
       setBusyModelId(null);
     }
@@ -446,36 +784,43 @@ export function useSettingsController() {
     }
   };
 
-  const handleSavePrompts = async () => {
-    const saved = await updateLlm(
-      {
-        edit_system_prompt: editPromptDraft(),
-        polish_system_prompt: polishPromptDraft(),
-      },
-      "プロンプトを保存しました",
-    );
-    if (saved) syncDraftsFromConfig(saved);
+  const handleSavePrompt = async (kind: LlmTaskMode) => {
+    if (kind === "edit") {
+      const saved = await updateLlm(
+        { edit_system_prompt: editPromptDraft() },
+        "編集プロンプトを保存しました",
+      );
+      if (saved) setEditPromptDraft(saved.llm.edit_system_prompt);
+    } else {
+      const saved = await updateLlm(
+        { polish_system_prompt: polishPromptDraft() },
+        "整形プロンプトを保存しました",
+      );
+      if (saved) setPolishPromptDraft(saved.llm.polish_system_prompt);
+    }
   };
 
-  const handleResetPrompt = async (kind: "edit" | "polish") => {
+  const handleDiscardPrompt = (kind: LlmTaskMode) => {
+    const cfg = config();
+    if (!cfg) return;
+    if (kind === "edit") {
+      setEditPromptDraft(cfg.llm.edit_system_prompt);
+    } else {
+      setPolishPromptDraft(cfg.llm.polish_system_prompt);
+    }
+  };
+
+  const handleResetPrompt = async (kind: LlmTaskMode) => {
     setErrorBanner(null);
     try {
       const defaults = await fetchDefaultConfig();
       if (kind === "edit") {
-        const saved = await updateLlm(
-          { edit_system_prompt: defaults.llm.edit_system_prompt },
-          "編集プロンプトを初期化しました",
-        );
-        if (saved) setEditPromptDraft(saved.llm.edit_system_prompt);
+        setEditPromptDraft(defaults.llm.edit_system_prompt);
       } else {
-        const saved = await updateLlm(
-          { polish_system_prompt: defaults.llm.polish_system_prompt },
-          "整形プロンプトを初期化しました",
-        );
-        if (saved) setPolishPromptDraft(saved.llm.polish_system_prompt);
+        setPolishPromptDraft(defaults.llm.polish_system_prompt);
       }
     } catch (err) {
-      setErrorBanner(`プロンプトの初期化に失敗しました: ${String(err)}`);
+      setErrorBanner(`初期プロンプトの取得に失敗しました: ${String(err)}`);
     }
   };
 
@@ -484,22 +829,37 @@ export function useSettingsController() {
     selectTab,
     config,
     setup,
-    modelGroups,
+    asrModels,
+    llmModels,
+    externalModels,
+    externalAsrModels,
+    externalLlmModels,
+    selectedAsrModelValue,
+    selectedPolishModelValue,
+    selectedEditModelValue,
+    polishModelReady,
+    editModelReady,
+    isExternalModelActive,
+    hasAnyAvailableLlm,
     permissions,
     permissionsMissing,
     saveFeedback,
     errorBanner,
     editPromptDraft,
     setEditPromptDraft,
+    editPromptDirty,
     polishPromptDraft,
     setPolishPromptDraft,
-    promptsDirty,
+    polishPromptDirty,
     capturingTarget,
-    confirmDeleteId,
-    setConfirmDeleteId,
     busyModelId,
     persistConfig,
+    updateAsr,
     updateLlm,
+    handleSelectAsrModel,
+    handleSelectLlmModel,
+    handleSaveExternalModel,
+    handleDeleteExternalModel,
     handleStartCapture,
     handleCancelCapture,
     handleResetShortcut,
@@ -507,12 +867,12 @@ export function useSettingsController() {
     handleDownloadModel,
     handleCancelDownload,
     handleDeleteModel,
-    handleActivateModel,
     handleRefreshPermissions,
     handleOpenPermissionSettings,
     handleOpenConfigFile,
     handleOpenModelsDir,
-    handleSavePrompts,
+    handleSavePrompt,
+    handleDiscardPrompt,
     handleResetPrompt,
   };
 }

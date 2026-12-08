@@ -153,7 +153,7 @@ export async function subscribeSettingsTab(
     const val = event.payload;
     if (
       val === "general" ||
-      val === "ai" ||
+      val === "llm" ||
       val === "models" ||
       val === "permissions"
     ) {

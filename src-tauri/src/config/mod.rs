@@ -12,6 +12,26 @@ use std::fs;
 use std::path::PathBuf;
 use tracing::{info, warn};
 
+/// Kind of an OpenAI-compatible external API model entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalModelKind {
+    Asr,
+    Llm,
+}
+
+/// User-managed OpenAI-compatible external API model profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalModelConfig {
+    pub id: String,
+    pub kind: ExternalModelKind,
+    pub name: String,
+    pub endpoint: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
 /// Top-level persisted application configuration (`~/Library/Application Support/coesh/config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +45,8 @@ pub struct AppConfig {
     pub cancel_shortcut: ShortcutConfig,
     pub asr: AsrConfig,
     pub llm: LlmConfig,
+    #[serde(default)]
+    pub external_models: Vec<ExternalModelConfig>,
     pub vad: VadConfig,
     pub input: InputConfig,
 }
@@ -38,6 +60,7 @@ impl Default for AppConfig {
             cancel_shortcut: default_cancel_shortcut(),
             asr: AsrConfig::default(),
             llm: LlmConfig::default(),
+            external_models: Vec::new(),
             vad: VadConfig::default(),
             input: InputConfig::default(),
         }
@@ -58,6 +81,9 @@ pub struct AsrConfig {
     pub hf_repo: Option<String>,
     pub endpoint: String,
     pub api_key: Option<String>,
+    /// References an `AppConfig::external_models` entry when `provider == "openai_compatible"`.
+    #[serde(default)]
+    pub external_model_id: Option<String>,
 }
 
 impl Default for AsrConfig {
@@ -69,38 +95,98 @@ impl Default for AsrConfig {
             output_mode: "clean".to_string(),
             local_model_dir: None,
             hf_repo: None,
-            endpoint: "http://127.0.0.1:18421".to_string(),
+            endpoint: String::new(),
             api_key: None,
+            external_model_id: None,
         }
     }
+}
+
+/// Per-task LLM model selection overriding the legacy top-level `LlmConfig` fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmModelBinding {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub external_model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
-    /// Provider id: `"embedded_llama_cpp"` (built-in Metal 4 Gemma 4 E4B GGUF; id preserved for config compatibility)
-    /// or `"openai_compatible"`.
+    /// Legacy/fallback provider id: `"embedded_llama_cpp"` or `"openai_compatible"`.
     pub provider: String,
     pub model: String,
     pub local_model_path: Option<String>,
     pub gguf_url: Option<String>,
     pub endpoint: String,
     pub api_key: Option<String>,
-    pub temperature: f32,
-    #[serde(default = "default_true")]
-    pub edit_reasoning: bool,
+    /// Legacy/fallback external model id when `provider == "openai_compatible"`.
     #[serde(default)]
-    pub polish_reasoning: bool,
-    /// Upper bound on internal thinking tokens when reasoning is enabled (`0` = unlimited).
-    #[serde(default = "default_reasoning_budget_tokens")]
-    pub reasoning_budget_tokens: u32,
+    pub external_model_id: Option<String>,
+    /// Model override for dictation polish (`None` inherits the top-level fields).
+    #[serde(default)]
+    pub polish_model: Option<LlmModelBinding>,
     #[serde(default = "default_true")]
     pub polish_dictation: bool,
     #[serde(default = "default_true")]
-    pub use_surrounding_context: bool,
-    pub edit_system_prompt: String,
+    pub polish_use_surrounding_context: bool,
+    #[serde(default)]
+    pub polish_reasoning: bool,
+    /// Upper bound on internal thinking tokens for dictation polish (`0` = unlimited).
+    #[serde(default = "default_reasoning_budget_tokens")]
+    pub polish_reasoning_budget_tokens: u32,
+    #[serde(default)]
+    pub polish_temperature: f32,
     #[serde(default = "default_polish_system_prompt")]
     pub polish_system_prompt: String,
+    /// Model override for voice text editing (`None` inherits the top-level fields).
+    #[serde(default)]
+    pub edit_model: Option<LlmModelBinding>,
+    #[serde(default = "default_true")]
+    pub edit_enabled: bool,
+    #[serde(default = "default_true")]
+    pub edit_use_surrounding_context: bool,
+    #[serde(default = "default_true")]
+    pub edit_reasoning: bool,
+    /// Upper bound on internal thinking tokens for text editing (`0` = unlimited).
+    #[serde(default = "default_reasoning_budget_tokens")]
+    pub edit_reasoning_budget_tokens: u32,
+    #[serde(default = "default_edit_temperature")]
+    pub edit_temperature: f32,
+    pub edit_system_prompt: String,
+}
+
+impl LlmConfig {
+    pub fn any_ai_enabled(&self) -> bool {
+        self.polish_dictation || self.edit_enabled
+    }
+
+    /// Resolve effective provider/model/endpoint/key for dictation polish.
+    pub fn resolved_polish_config(&self) -> LlmConfig {
+        self.with_binding(self.polish_model.as_ref())
+    }
+
+    /// Resolve effective provider/model/endpoint/key for voice text editing.
+    pub fn resolved_edit_config(&self) -> LlmConfig {
+        self.with_binding(self.edit_model.as_ref())
+    }
+
+    fn with_binding(&self, binding: Option<&LlmModelBinding>) -> LlmConfig {
+        let mut out = self.clone();
+        if let Some(b) = binding {
+            out.provider = b.provider.clone();
+            out.model = b.model.clone();
+            out.endpoint = b.endpoint.clone();
+            out.api_key = b.api_key.clone();
+            out.external_model_id = b.external_model_id.clone();
+        }
+        out
+    }
 }
 
 fn default_true() -> bool {
@@ -111,6 +197,10 @@ fn default_reasoning_budget_tokens() -> u32 {
     256
 }
 
+fn default_edit_temperature() -> f32 {
+    0.2
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -118,16 +208,23 @@ impl Default for LlmConfig {
             model: "gemma-4-E4B-it".to_string(),
             local_model_path: None,
             gguf_url: None,
-            endpoint: "http://127.0.0.1:8080".to_string(),
+            endpoint: String::new(),
             api_key: None,
-            temperature: 0.2,
-            edit_reasoning: true,
-            polish_reasoning: false,
-            reasoning_budget_tokens: default_reasoning_budget_tokens(),
+            external_model_id: None,
+            polish_model: None,
             polish_dictation: true,
-            use_surrounding_context: true,
-            edit_system_prompt: default_edit_system_prompt(),
+            polish_use_surrounding_context: true,
+            polish_reasoning: false,
+            polish_reasoning_budget_tokens: default_reasoning_budget_tokens(),
+            polish_temperature: 0.0,
             polish_system_prompt: default_polish_system_prompt(),
+            edit_model: None,
+            edit_enabled: true,
+            edit_use_surrounding_context: true,
+            edit_reasoning: true,
+            edit_reasoning_budget_tokens: default_reasoning_budget_tokens(),
+            edit_temperature: default_edit_temperature(),
+            edit_system_prompt: default_edit_system_prompt(),
         }
     }
 }
@@ -160,8 +257,10 @@ impl Default for VadConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfig {
-    /// Fallback to `Cmd+C` clipboard snapshot (with immediate restore) when macOS Accessibility does not expose selection.
-    pub clipboard_fallback_for_selection: bool,
+    /// Fall back to temporary clipboard usage (`Cmd+C` / `Cmd+V`) when macOS Accessibility cannot directly read or write.
+    #[serde(default = "default_true", alias = "clipboard_fallback_for_selection")]
+    pub use_clipboard_fallback: bool,
+    #[serde(default = "default_true")]
     pub restore_clipboard: bool,
     /// Delay (ms) after sending `Cmd+V` before restoring the previous clipboard.
     pub paste_delay_ms: u64,
@@ -170,7 +269,7 @@ pub struct InputConfig {
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
-            clipboard_fallback_for_selection: true,
+            use_clipboard_fallback: true,
             restore_clipboard: true,
             paste_delay_ms: 110,
         }
@@ -236,11 +335,21 @@ mod tests {
     #[test]
     fn reasoning_defaults_are_separate_for_edit_and_polish() {
         let cfg = AppConfig::default();
+        assert!(cfg.llm.edit_enabled);
+        assert!(cfg.llm.polish_dictation);
+        assert!(cfg.llm.any_ai_enabled());
         assert!(cfg.llm.edit_reasoning);
         assert!(!cfg.llm.polish_reasoning);
-        assert_eq!(cfg.llm.reasoning_budget_tokens, 256);
-        assert!(cfg.llm.polish_dictation);
-        assert!(cfg.llm.use_surrounding_context);
+        assert_eq!(cfg.llm.polish_reasoning_budget_tokens, 256);
+        assert_eq!(cfg.llm.edit_reasoning_budget_tokens, 256);
+        assert!((cfg.llm.polish_temperature - 0.0).abs() < 1e-6);
+        assert!((cfg.llm.edit_temperature - 0.2).abs() < 1e-6);
+        assert!(cfg.llm.polish_use_surrounding_context);
+        assert!(cfg.llm.edit_use_surrounding_context);
+        assert!(cfg.llm.polish_model.is_none());
+        assert!(cfg.llm.edit_model.is_none());
+        assert!(cfg.asr.endpoint.is_empty());
+        assert!(cfg.llm.endpoint.is_empty());
     }
 
     #[test]
@@ -250,7 +359,7 @@ mod tests {
         assert_eq!(from_empty.llm.provider, "embedded_llama_cpp");
         assert_eq!(from_empty.vad.max_chunk_ms, 35_000);
 
-        // Legacy configs containing removed fields (like split_search_window_ms) must parse cleanly.
+        // Legacy configs containing removed fields (like split_search_window_ms / temperature) must parse cleanly.
         let legacy = r#"{
             "vad": {
                 "speech_rms_threshold": 0.01,
@@ -258,14 +367,71 @@ mod tests {
                 "max_chunk_ms": 20000
             },
             "llm": {
-                "temperature": 0.5
+                "temperature": 0.5,
+                "reasoning_budget_tokens": 128,
+                "edit_temperature": 0.4,
+                "polish_temperature": 0.1
+            },
+            "input": {
+                "clipboard_fallback_for_selection": false
             }
         }"#;
         let parsed: AppConfig = serde_json::from_str(legacy).expect("legacy json");
         assert!((parsed.vad.speech_rms_threshold - 0.01).abs() < 1e-6);
         assert_eq!(parsed.vad.max_chunk_ms, 20_000);
-        assert!((parsed.llm.temperature - 0.5).abs() < 1e-6);
+        assert!((parsed.llm.edit_temperature - 0.4).abs() < 1e-6);
+        assert!((parsed.llm.polish_temperature - 0.1).abs() < 1e-6);
+        assert!(parsed.llm.edit_enabled);
         assert!(parsed.llm.edit_reasoning);
         assert!(!parsed.llm.polish_reasoning);
+        assert!(!parsed.input.use_clipboard_fallback);
+        assert!(parsed.external_models.is_empty());
+        assert!(parsed.asr.external_model_id.is_none());
+        assert!(parsed.llm.external_model_id.is_none());
+    }
+
+    #[test]
+    fn external_models_and_selection_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.external_models.push(ExternalModelConfig {
+            id: "ext-llm-1".to_string(),
+            kind: ExternalModelKind::Llm,
+            name: "GPT-4o mini".to_string(),
+            endpoint: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            api_key: Some("sk-test".to_string()),
+        });
+        cfg.external_models.push(ExternalModelConfig {
+            id: "ext-asr-1".to_string(),
+            kind: ExternalModelKind::Asr,
+            name: "Whisper".to_string(),
+            endpoint: "https://api.openai.com/v1".to_string(),
+            model: "whisper-1".to_string(),
+            api_key: None,
+        });
+        cfg.llm.polish_model = Some(LlmModelBinding {
+            provider: "openai_compatible".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            endpoint: "https://api.openai.com/v1".to_string(),
+            api_key: Some("sk-test".to_string()),
+            external_model_id: Some("ext-llm-1".to_string()),
+        });
+        cfg.asr.external_model_id = Some("ext-asr-1".to_string());
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.external_models.len(), 2);
+        assert_eq!(parsed.external_models[0].kind, ExternalModelKind::Llm);
+        assert_eq!(parsed.external_models[1].kind, ExternalModelKind::Asr);
+        assert_eq!(
+            parsed.llm.resolved_polish_config().provider,
+            "openai_compatible"
+        );
+        assert_eq!(parsed.llm.resolved_polish_config().model, "gpt-4o-mini");
+        assert_eq!(
+            parsed.llm.resolved_edit_config().provider,
+            "embedded_llama_cpp"
+        );
+        assert_eq!(parsed.asr.external_model_id.as_deref(), Some("ext-asr-1"));
     }
 }

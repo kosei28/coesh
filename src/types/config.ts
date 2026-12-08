@@ -20,6 +20,17 @@ export interface CapturedShortcutPayload {
   shortcut: ShortcutConfig;
 }
 
+export type ExternalModelKind = "asr" | "llm";
+
+export interface ExternalModelConfig {
+  id: string;
+  kind: ExternalModelKind;
+  name: string;
+  endpoint: string;
+  model: string;
+  api_key: string | null;
+}
+
 export interface AsrConfig {
   provider: string;
   model: string;
@@ -29,6 +40,15 @@ export interface AsrConfig {
   hf_repo: string | null;
   endpoint: string;
   api_key: string | null;
+  external_model_id: string | null;
+}
+
+export interface LlmModelBinding {
+  provider: string;
+  model: string;
+  endpoint: string;
+  api_key: string | null;
+  external_model_id: string | null;
 }
 
 export interface LlmConfig {
@@ -38,14 +58,21 @@ export interface LlmConfig {
   gguf_url: string | null;
   endpoint: string;
   api_key: string | null;
-  temperature: number;
-  edit_reasoning: boolean;
-  polish_reasoning: boolean;
-  reasoning_budget_tokens: number;
+  external_model_id: string | null;
+  polish_model: LlmModelBinding | null;
   polish_dictation: boolean;
-  use_surrounding_context: boolean;
-  edit_system_prompt: string;
+  polish_use_surrounding_context: boolean;
+  polish_reasoning: boolean;
+  polish_reasoning_budget_tokens: number;
+  polish_temperature: number;
   polish_system_prompt: string;
+  edit_model: LlmModelBinding | null;
+  edit_enabled: boolean;
+  edit_use_surrounding_context: boolean;
+  edit_reasoning: boolean;
+  edit_reasoning_budget_tokens: number;
+  edit_temperature: number;
+  edit_system_prompt: string;
 }
 
 export interface VadConfig {
@@ -56,7 +83,7 @@ export interface VadConfig {
 }
 
 export interface InputConfig {
-  clipboard_fallback_for_selection: boolean;
+  use_clipboard_fallback: boolean;
   restore_clipboard: boolean;
   paste_delay_ms: number;
 }
@@ -68,6 +95,7 @@ export interface AppConfig {
   cancel_shortcut: ShortcutConfig;
   asr: AsrConfig;
   llm: LlmConfig;
+  external_models: ExternalModelConfig[];
   vad: VadConfig;
   input: InputConfig;
 }
@@ -97,4 +125,4 @@ export interface SystemStatus {
   configPath: string;
 }
 
-export type SettingsTabId = "general" | "ai" | "models" | "permissions";
+export type SettingsTabId = "general" | "llm" | "models" | "permissions";

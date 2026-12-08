@@ -9,11 +9,12 @@ import {
 import { For, Show } from "solid-js";
 import { css } from "../../styled-system/css";
 import type { SettingsTabId } from "../types/index.ts";
-import { AiTab } from "./settings/AiTab.tsx";
 import { GeneralTab } from "./settings/GeneralTab.tsx";
+import { BrandMarkIcon, FileCodeIcon, NavIcon } from "./settings/icons.tsx";
+import { LlmTab } from "./settings/LlmTab.tsx";
 import { ModelsTab } from "./settings/ModelsTab.tsx";
 import { PermissionsTab } from "./settings/PermissionsTab.tsx";
-import { buttonRecipe, NavIcon } from "./settings/primitives.tsx";
+import { buttonRecipe } from "./settings/primitives.tsx";
 import { useSettingsController } from "./settings/useSettingsController.ts";
 
 export function SettingsWindow() {
@@ -25,7 +26,7 @@ export function SettingsWindow() {
     alert?: () => boolean;
   }> = [
     { id: "general", label: "一般" },
-    { id: "ai", label: "AI" },
+    { id: "llm", label: "LLM" },
     { id: "models", label: "モデル", alert: () => ctrl.setup.needsDownload },
     { id: "permissions", label: "権限", alert: ctrl.permissionsMissing },
   ];
@@ -52,6 +53,9 @@ export function SettingsWindow() {
           width: "180px",
           flexShrink: 0,
           bg: "surface.sidebar",
+          borderRightWidth: "1px",
+          borderRightStyle: "solid",
+          borderRightColor: "surface.divider",
           padding: "20px 12px 14px",
           display: "flex",
           flexDirection: "column",
@@ -73,6 +77,10 @@ export function SettingsWindow() {
               gap: "8px",
             })}
           >
+            <BrandMarkIcon
+              size={15}
+              class={css({ color: "accent.primaryText" })}
+            />
             <span
               class={css({
                 fontSize: "15px",
@@ -154,13 +162,14 @@ export function SettingsWindow() {
 
         <Button
           onClick={() => ctrl.handleOpenConfigFile()}
-          class={`${buttonRecipe({ variant: "ghost" })} ${css({
+          class={`${buttonRecipe({ variant: "ghost", size: "md" })} ${css({
             width: "100%",
-            padding: "7px 10px",
-            textAlign: "left",
+            justifyContent: "flex-start",
+            padding: "0 10px",
           })}`}
         >
-          config.json を開く
+          <FileCodeIcon size={13} />
+          <span>config.json を開く</span>
         </Button>
       </aside>
 
@@ -184,6 +193,9 @@ export function SettingsWindow() {
               transform: "translateX(-50%)",
               padding: "8px 14px",
               borderRadius: "pill",
+              borderWidth: "1px",
+              borderStyle: "solid",
+              borderColor: "surface.hudBorder",
               bg: "surface.toast",
               color: "fg.primary",
               fontSize: "12px",
@@ -229,8 +241,8 @@ export function SettingsWindow() {
         <TabsPanel value="general">
           <GeneralTab ctrl={ctrl} />
         </TabsPanel>
-        <TabsPanel value="ai">
-          <AiTab ctrl={ctrl} />
+        <TabsPanel value="llm">
+          <LlmTab ctrl={ctrl} />
         </TabsPanel>
         <TabsPanel value="models">
           <ModelsTab ctrl={ctrl} />

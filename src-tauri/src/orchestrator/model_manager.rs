@@ -3,7 +3,7 @@ use crate::config::AppConfig;
 use crate::models::{
     asr_model_spec, delete_catalog_model_files, download_catalog_model, find_asr_spec_by_id,
     find_llm_spec_by_id, is_asr_model_ready, is_asr_spec_ready, is_catalog_model_ready,
-    is_llm_model_ready, is_llm_spec_ready, llm_model_spec, uses_embedded_asr, uses_embedded_llm,
+    is_llm_spec_ready, llm_model_spec, needs_embedded_llm, uses_embedded_asr, uses_embedded_llm,
     DownloadOutcome, ModelDownloadProgress, ModelItemStatus, SetupState, ASR_MODEL_SPECS,
     LLM_MODEL_SPECS,
 };
@@ -20,8 +20,9 @@ impl AppOrchestrator {
         if uses_embedded_asr(&cfg.asr) && !is_asr_model_ready(&cfg.asr) {
             to_download.push(asr_model_spec(&cfg.asr).id.to_string());
         }
-        if uses_embedded_llm(&cfg.llm) && !is_llm_model_ready(&cfg.llm) {
-            to_download.push(llm_model_spec(&cfg.llm).id.to_string());
+        let llm_spec = llm_model_spec(&cfg.llm);
+        if needs_embedded_llm(&cfg.llm) && !is_llm_spec_ready(llm_spec, &cfg.llm) {
+            to_download.push(llm_spec.id.to_string());
         }
         for id in to_download {
             let _ = self.download_model(id)?;
@@ -128,7 +129,7 @@ impl AppOrchestrator {
                         && asr_model_spec(&current_cfg.asr).id == id_task
                     {
                         orch.preload_active_asr().await;
-                    } else if uses_embedded_llm(&current_cfg.llm)
+                    } else if needs_embedded_llm(&current_cfg.llm)
                         && llm_model_spec(&current_cfg.llm).id == id_task
                     {
                         orch.preload_active_llm().await;
@@ -178,7 +179,7 @@ impl AppOrchestrator {
         let is_active_asr =
             uses_embedded_asr(&cfg.asr) && asr_model_spec(&cfg.asr).id == model_id;
         let is_active_llm =
-            uses_embedded_llm(&cfg.llm) && llm_model_spec(&cfg.llm).id == model_id;
+            needs_embedded_llm(&cfg.llm) && llm_model_spec(&cfg.llm).id == model_id;
         if is_active_asr || is_active_llm {
             return Err(
                 "使用中のモデルは削除できません。先に別のモデルへ切り替えてください。".to_string(),
@@ -205,9 +206,11 @@ impl AppOrchestrator {
                         .to_string(),
                 );
             }
+            cfg.asr.provider = "embedded_cohere_nano".to_string();
             cfg.asr.model = spec.model_key.to_string();
             cfg.asr.hf_repo = None;
             cfg.asr.local_model_dir = None;
+            cfg.asr.external_model_id = None;
             return self.update_config(cfg).map_err(|e| e.to_string());
         }
 
@@ -218,7 +221,9 @@ impl AppOrchestrator {
                         .to_string(),
                 );
             }
+            cfg.llm.provider = "embedded_llama_cpp".to_string();
             cfg.llm.model = spec.model_key.to_string();
+            cfg.llm.external_model_id = None;
             return self.update_config(cfg).map_err(|e| e.to_string());
         }
 
@@ -245,18 +250,25 @@ impl AppOrchestrator {
 
     pub(crate) async fn preload_active_llm(self: &Arc<Self>) {
         let cfg = self.config.read().clone();
-        if !uses_embedded_llm(&cfg.llm) || !is_llm_model_ready(&cfg.llm) {
+        let spec = llm_model_spec(&cfg.llm);
+        if !needs_embedded_llm(&cfg.llm) || !is_llm_spec_ready(spec, &cfg.llm) {
             return;
         }
-        let spec_id = llm_model_spec(&cfg.llm).id;
+        let spec_id = spec.id;
         let all_ids: Vec<&str> = LLM_MODEL_SPECS.iter().map(|s| s.id).collect();
-        let llm = self.llm.read().clone();
+        let llm = if cfg.llm.polish_dictation
+            && uses_embedded_llm(&cfg.llm.resolved_polish_config())
+        {
+            self.polish_llm.read().clone()
+        } else {
+            self.edit_llm.read().clone()
+        };
         self.run_preload(
             "LLM",
             spec_id,
             &all_ids,
             async move { llm.preload().await },
-            |cur| uses_embedded_llm(&cur.llm) && llm_model_spec(&cur.llm).id == spec_id,
+            |cur| needs_embedded_llm(&cur.llm) && llm_model_spec(&cur.llm).id == spec_id,
         )
         .await;
     }

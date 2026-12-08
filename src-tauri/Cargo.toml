@@ -34,8 +34,8 @@ tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry", "NSError"] }
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSColor", "NSPasteboard", "NSScreen"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSString", "NSGeometry", "NSError"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSColor", "NSPasteboard", "NSPasteboardItem", "NSScreen"] }
 objc2-metal = { version = "0.3", features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLLibrary", "MTLFunctionConstantValues", "MTLTypes", "MTLResource", "MTLDataType"] }
 
 [profile.dev.package."*"]

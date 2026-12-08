@@ -58,7 +58,11 @@ pub(crate) fn is_asr_spec_ready_in(base_dir: &Path, spec: AsrModelSpec, cfg: &As
 }
 
 pub fn is_asr_model_ready(cfg: &AsrConfig) -> bool {
-    !uses_embedded_asr(cfg) || is_asr_spec_ready(asr_model_spec(cfg), cfg)
+    if uses_embedded_asr(cfg) {
+        is_asr_spec_ready(asr_model_spec(cfg), cfg)
+    } else {
+        !cfg.endpoint.trim().is_empty() && !cfg.model.trim().is_empty()
+    }
 }
 
 pub fn is_llm_spec_ready(spec: LlmModelSpec, cfg: &LlmConfig) -> bool {
@@ -70,7 +74,11 @@ pub(crate) fn is_llm_spec_ready_in(base_dir: &Path, spec: LlmModelSpec, cfg: &Ll
 }
 
 pub fn is_llm_model_ready(cfg: &LlmConfig) -> bool {
-    !uses_embedded_llm(cfg) || is_llm_spec_ready(llm_model_spec(cfg), cfg)
+    if uses_embedded_llm(cfg) {
+        is_llm_spec_ready(llm_model_spec(cfg), cfg)
+    } else {
+        !cfg.endpoint.trim().is_empty() && !cfg.model.trim().is_empty()
+    }
 }
 
 pub fn is_catalog_model_ready(model_id: &str, asr_cfg: &AsrConfig, llm_cfg: &LlmConfig) -> bool {

@@ -20,6 +20,8 @@ import {
 } from "../../lib/shortcuts.ts";
 import type { ShortcutTarget } from "../../types/index.ts";
 import { ASR_LANGUAGE_OPTIONS } from "./constants.ts";
+import { CheckIcon, ChevronDownIcon, RotateCcwIcon } from "./icons.tsx";
+import { ModelSelect } from "./ModelSelect.tsx";
 import {
   buttonRecipe,
   RowDivider,
@@ -40,11 +42,11 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
 
           <SectionGroup title="起動">
             <SettingRow
-              title="アプリ起動時に設定ウィンドウを開く"
-              description="オフにするとメニューバー常駐のみで起動します"
+              title="起動時に設定を開く"
+              description="オフにするとメニューバーのみで起動します"
               right={
                 <ToggleSwitch
-                  label="アプリ起動時に設定ウィンドウを開く"
+                  label="起動時に設定を開く"
                   checked={cfg().open_settings_on_startup}
                   onChange={(checked) =>
                     void props.ctrl.persistConfig((prev) => ({
@@ -59,8 +61,23 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
 
           <SectionGroup title="音声認識">
             <SettingRow
-              title="認識言語"
-              description="全 14 言語および自動検出に対応"
+              title="使用モデル"
+              description="音声の文字起こしに使うモデルを選びます"
+              right={
+                <ModelSelect
+                  ariaLabel="音声認識モデル"
+                  value={props.ctrl.selectedAsrModelValue()}
+                  localModels={props.ctrl.asrModels}
+                  externalModels={props.ctrl.externalAsrModels()}
+                  disabled={props.ctrl.busyModelId() !== null}
+                  onChange={(val) => void props.ctrl.handleSelectAsrModel(val)}
+                />
+              }
+            />
+            <RowDivider />
+            <SettingRow
+              title="言語"
+              description="自動検出または使用する言語を指定します"
               right={
                 <Select
                   value={cfg().asr.language ?? "auto"}
@@ -76,15 +93,18 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
                   }}
                 >
                   <SelectTrigger
-                    aria-label="認識言語"
+                    aria-label="言語"
                     class={css({
-                      minWidth: "188px",
-                      padding: "6px 10px 6px 12px",
+                      width: "216px",
+                      height: "28px",
+                      padding: "0 10px 0 12px",
                       borderRadius: "8px",
+                      borderWidth: "1px",
+                      borderStyle: "solid",
+                      borderColor: "surface.cardBorder",
                       bg: "surface.control",
                       color: "fg.primary",
-                      border: "none",
-                      fontSize: "12.5px",
+                      fontSize: "12px",
                       fontWeight: "500",
                       cursor: "pointer",
                       display: "inline-flex",
@@ -107,20 +127,10 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
                         whiteSpace: "nowrap",
                       })}
                     />
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                      class={css({ opacity: 0.65, flexShrink: 0 })}
-                    >
-                      <path d="m6 9 6 6 6-6" />
-                    </svg>
+                    <ChevronDownIcon
+                      size={13}
+                      class={css({ opacity: 0.65 })}
+                    />
                   </SelectTrigger>
 
                   <SelectContent
@@ -169,11 +179,11 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
                             <SelectItemIndicator
                               class={css({
                                 color: "accent.primaryText",
-                                fontSize: "12px",
-                                fontWeight: "700",
+                                display: "inline-flex",
+                                alignItems: "center",
                               })}
                             >
-                              ✓
+                              <CheckIcon size={13} />
                             </SelectItemIndicator>
                           </SelectItem>
                         )}
@@ -187,28 +197,28 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
 
           <SectionGroup
             title="ショートカット"
-            caption="修飾キー単体（右 ⌥ / Fn など）も、キー組み合わせ（⌘ + Return / ⌥ + Space など）もそのまま押して登録できます。"
+            caption="修飾キー単体（右 ⌥ や Fn など）またはキーの組み合わせで登録できます。"
           >
             <For
               each={[
                 {
                   target: "push_to_talk" as ShortcutTarget,
                   title: "Push-to-Talk",
-                  description: "押している間、音声入力・AI 編集指示を録音",
+                  description: "押している間だけ録音します",
                   value: () => cfg().shortcut,
                   defaultValue: DEFAULT_PTT_SHORTCUT,
                 },
                 {
                   target: "confirm" as ShortcutTarget,
-                  title: "編集結果を確定して貼り付け",
-                  description: "AI 編集のプレビュー中に確定して挿入",
+                  title: "編集を確定",
+                  description: "プレビュー中の編集結果を反映します",
                   value: () => cfg().confirm_shortcut,
                   defaultValue: DEFAULT_CONFIRM_SHORTCUT,
                 },
                 {
                   target: "cancel" as ShortcutTarget,
-                  title: "キャンセル / 閉じる",
-                  description: "録音・整形・AI 編集・レビューを中止",
+                  title: "キャンセル",
+                  description: "録音や編集中に操作を中止します",
                   value: () => cfg().cancel_shortcut,
                   defaultValue: DEFAULT_CANCEL_SHORTCUT,
                 },
@@ -235,7 +245,10 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
                             <>
                               <span
                                 class={css({
-                                  padding: "5px 10px",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  height: "26px",
+                                  padding: "0 10px",
                                   borderRadius: "7px",
                                   bg: "accent.primarySoft",
                                   color: "accent.primaryText",
@@ -248,7 +261,10 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
                               </span>
                               <Button
                                 onClick={() => props.ctrl.handleCancelCapture()}
-                                class={buttonRecipe({ variant: "ghost" })}
+                                class={buttonRecipe({
+                                  variant: "ghost",
+                                  size: "sm",
+                                })}
                               >
                                 キャンセル
                               </Button>
@@ -257,9 +273,16 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
                         >
                           <kbd
                             class={css({
-                              padding: "5px 10px",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              height: "26px",
+                              padding: "0 10px",
                               borderRadius: "7px",
+                              borderWidth: "1px",
+                              borderStyle: "solid",
+                              borderColor: "surface.cardBorder",
                               bg: "surface.control",
+                              boxShadow: "inset 0 -1px 0 rgba(0, 0, 0, 0.35)",
                               color: "fg.primary",
                               fontFamily: "mono",
                               fontSize: "11.5px",
@@ -271,19 +294,26 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
                           </kbd>
                           <Show when={isCustom()}>
                             <Button
+                              aria-label={`${row.title}を初期値に戻す`}
                               onClick={() =>
                                 props.ctrl.handleResetShortcut(row.target)
                               }
-                              class={buttonRecipe({ variant: "ghost" })}
+                              class={buttonRecipe({
+                                variant: "ghost",
+                                size: "icon",
+                              })}
                             >
-                              戻す
+                              <RotateCcwIcon size={12} />
                             </Button>
                           </Show>
                           <Button
                             onClick={() =>
                               props.ctrl.handleStartCapture(row.target)
                             }
-                            class={buttonRecipe({ variant: "tonal" })}
+                            class={buttonRecipe({
+                              variant: "tonal",
+                              size: "sm",
+                            })}
                           >
                             変更
                           </Button>
@@ -296,20 +326,20 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
             </For>
           </SectionGroup>
 
-          <SectionGroup title="テキスト取得・貼り付け">
+          <SectionGroup title="テキスト入力">
             <SettingRow
-              title="選択テキスト取得のフォールバック"
-              description="ブラウザ等で直接取得できない場合、一時的に ⌘C を使用"
+              title="クリップボードを経由する"
+              description="直接読み書きできないアプリで、一時的にクリップボードを使用します"
               right={
                 <ToggleSwitch
-                  label="選択テキスト取得のフォールバック"
-                  checked={cfg().input.clipboard_fallback_for_selection}
+                  label="クリップボードを経由する"
+                  checked={cfg().input.use_clipboard_fallback}
                   onChange={(checked) =>
                     void props.ctrl.persistConfig((prev) => ({
                       ...prev,
                       input: {
                         ...prev.input,
-                        clipboard_fallback_for_selection: checked,
+                        use_clipboard_fallback: checked,
                       },
                     }))
                   }
@@ -318,12 +348,14 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
             />
             <RowDivider />
             <SettingRow
-              title="貼り付け後にクリップボードを復元"
-              description="挿入完了後、元のクリップボード内容を自動で戻します"
+              title="元のクリップボードを復元"
+              description="クリップボードを使用したあと、元の内容に戻します"
+              disabled={!cfg().input.use_clipboard_fallback}
               right={
                 <ToggleSwitch
-                  label="貼り付け後にクリップボードを復元"
+                  label="元のクリップボードを復元"
                   checked={cfg().input.restore_clipboard}
+                  disabled={!cfg().input.use_clipboard_fallback}
                   onChange={(checked) =>
                     void props.ctrl.persistConfig((prev) => ({
                       ...prev,

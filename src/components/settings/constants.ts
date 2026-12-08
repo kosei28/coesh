@@ -34,16 +34,16 @@ export const PERMISSION_ROWS: Array<{
   {
     section: "accessibility",
     title: "アクセシビリティ",
-    description: "選択中テキストの読み取りと、結果の自動貼り付けに使用",
+    description: "選択テキストの読み取りとテキスト入力に使います",
   },
   {
     section: "input_monitoring",
     title: "入力監視",
-    description: "グローバルショートカット検知と、HUD 表示中のキー捕捉に使用",
+    description: "ショートカットの検知に使います",
   },
   {
     section: "microphone",
     title: "マイク",
-    description: "音声入力の録音に使用",
+    description: "音声の録音に使います",
   },
 ];

@@ -18,8 +18,9 @@ use crate::macos::overlay::{hide_overlay, show_overlay_without_focus};
 use crate::macos::permissions::{check_permissions, request_permissions};
 use crate::macos::selection::SurroundingContext;
 use crate::models::{
-    build_setup_state, is_asr_model_ready, is_llm_model_ready, short_asr_label, short_llm_label,
-    uses_embedded_asr, uses_embedded_llm, ModelRuntimeInfo, SetupState, SETUP_EVENT_NAME,
+    build_setup_state, is_asr_model_ready, is_llm_model_ready, is_llm_spec_ready, llm_model_spec,
+    needs_embedded_llm, short_asr_label, short_llm_label, uses_embedded_asr, uses_embedded_llm,
+    ModelRuntimeInfo, SetupState, LLM_MODEL_SPECS, SETUP_EVENT_NAME,
 };
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -62,12 +63,25 @@ pub(crate) fn llm_runtime_changed(prev: &LlmConfig, next: &LlmConfig) -> bool {
         || prev.api_key != next.api_key
 }
 
+fn build_llm_pair(cfg: &LlmConfig) -> (Arc<dyn LlmProvider>, Arc<dyn LlmProvider>) {
+    let polish_cfg = cfg.resolved_polish_config();
+    let edit_cfg = cfg.resolved_edit_config();
+    let polish = build_llm_provider(&polish_cfg);
+    let edit = if !llm_runtime_changed(&polish_cfg, &edit_cfg) {
+        Arc::clone(&polish)
+    } else {
+        build_llm_provider(&edit_cfg)
+    };
+    (polish, edit)
+}
+
 pub struct AppOrchestrator {
     pub(crate) app: AppHandle,
     pub(crate) config: RwLock<AppConfig>,
     pub(crate) shortcuts: Arc<RwLock<ActiveShortcuts>>,
     pub(crate) asr: RwLock<Arc<dyn AsrProvider>>,
-    pub(crate) llm: RwLock<Arc<dyn LlmProvider>>,
+    pub(crate) polish_llm: RwLock<Arc<dyn LlmProvider>>,
+    pub(crate) edit_llm: RwLock<Arc<dyn LlmProvider>>,
     pub(crate) hud: RwLock<HudState>,
     pub(crate) model_runtime: parking_lot::Mutex<HashMap<String, ModelRuntimeInfo>>,
     pub(crate) model_downloads: parking_lot::Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -91,7 +105,9 @@ impl AppOrchestrator {
         shortcuts: Arc<RwLock<ActiveShortcuts>>,
     ) -> Arc<Self> {
         let asr = build_asr_provider(&cfg.asr);
-        let llm = build_llm_provider(&cfg.llm);
+        let (polish_llm, edit_llm) = build_llm_pair(&cfg.llm);
+        let polish_cfg = cfg.llm.resolved_polish_config();
+        let edit_cfg = cfg.llm.resolved_edit_config();
         let perms = check_permissions();
 
         let hud = HudState {
@@ -100,7 +116,11 @@ impl AppOrchestrator {
             mode: SessionMode::Dictate,
             shortcut_label: cfg.shortcut.display_label(),
             asr_model_label: short_asr_label(&cfg.asr),
-            llm_model_label: short_llm_label(&cfg.llm),
+            llm_model_label: if cfg.llm.polish_dictation {
+                short_llm_label(&polish_cfg)
+            } else {
+                short_llm_label(&edit_cfg)
+            },
             audio_level: 0.0,
             committed_text: String::new(),
             provisional_text: String::new(),
@@ -109,7 +129,7 @@ impl AppOrchestrator {
             is_thinking: false,
             error_message: None,
             asr_ready: is_asr_model_ready(&cfg.asr),
-            llm_ready: is_llm_model_ready(&cfg.llm),
+            llm_ready: is_llm_model_ready(&polish_cfg) || is_llm_model_ready(&edit_cfg),
             permissions_ok: perms.all_granted(),
         };
 
@@ -118,7 +138,8 @@ impl AppOrchestrator {
             config: RwLock::new(cfg),
             shortcuts,
             asr: RwLock::new(asr),
-            llm: RwLock::new(llm),
+            polish_llm: RwLock::new(polish_llm),
+            edit_llm: RwLock::new(edit_llm),
             hud: RwLock::new(hud),
             model_runtime: parking_lot::Mutex::new(HashMap::new()),
             model_downloads: parking_lot::Mutex::new(HashMap::new()),
@@ -202,6 +223,7 @@ impl AppOrchestrator {
 
         let asr_changed = asr_runtime_changed(&prev_cfg.asr, &new_cfg.asr);
         if asr_changed
+            && uses_embedded_asr(&prev_cfg.asr)
             && uses_embedded_asr(&new_cfg.asr)
             && !is_asr_model_ready(&new_cfg.asr)
             && is_asr_model_ready(&prev_cfg.asr)
@@ -211,16 +233,32 @@ impl AppOrchestrator {
             );
         }
 
-        let llm_changed = llm_runtime_changed(&prev_cfg.llm, &new_cfg.llm);
-        if llm_changed
-            && uses_embedded_llm(&new_cfg.llm)
-            && !is_llm_model_ready(&new_cfg.llm)
-            && is_llm_model_ready(&prev_cfg.llm)
-        {
-            anyhow::bail!(
-                "選択した LLM モデルは未ダウンロードです。先にモデルタブからダウンロードしてください。"
-            );
+        let prev_polish = prev_cfg.llm.resolved_polish_config();
+        let next_polish = new_cfg.llm.resolved_polish_config();
+        let prev_edit = prev_cfg.llm.resolved_edit_config();
+        let next_edit = new_cfg.llm.resolved_edit_config();
+
+        let polish_changed = llm_runtime_changed(&prev_polish, &next_polish);
+        let edit_changed = llm_runtime_changed(&prev_edit, &next_edit);
+
+        for (changed, prev_slot, next_slot) in [
+            (polish_changed, &prev_polish, &next_polish),
+            (edit_changed, &prev_edit, &next_edit),
+        ] {
+            if changed
+                && uses_embedded_llm(prev_slot)
+                && uses_embedded_llm(next_slot)
+                && !is_llm_model_ready(next_slot)
+                && is_llm_model_ready(prev_slot)
+            {
+                anyhow::bail!(
+                    "選択した LLM モデルは未ダウンロードです。先にモデルタブからダウンロードしてください。"
+                );
+            }
         }
+
+        let prev_embedded_needed = needs_embedded_llm(&prev_cfg.llm);
+        let next_embedded_needed = needs_embedded_llm(&new_cfg.llm);
 
         save_config(&new_cfg)?;
         *self.shortcuts.write() = ActiveShortcuts::from_config(&new_cfg);
@@ -228,7 +266,7 @@ impl AppOrchestrator {
 
         if asr_changed {
             *self.asr.write() = build_asr_provider(&new_cfg.asr);
-            if is_asr_model_ready(&new_cfg.asr) {
+            if uses_embedded_asr(&new_cfg.asr) && is_asr_model_ready(&new_cfg.asr) {
                 let orch_warm = Arc::clone(self);
                 tauri::async_runtime::spawn(async move {
                     orch_warm.preload_active_asr().await;
@@ -236,23 +274,72 @@ impl AppOrchestrator {
             }
         }
 
-        if llm_changed {
-            *self.llm.write() = build_llm_provider(&new_cfg.llm);
-            if is_llm_model_ready(&new_cfg.llm) {
-                let orch_warm = Arc::clone(self);
-                tauri::async_runtime::spawn(async move {
-                    orch_warm.preload_active_llm().await;
-                });
+        if !next_embedded_needed && prev_embedded_needed {
+            let (new_polish, new_edit) = build_llm_pair(&new_cfg.llm);
+            *self.polish_llm.write() = new_polish;
+            *self.edit_llm.write() = new_edit;
+            let mut rt = self.model_runtime.lock();
+            for spec in LLM_MODEL_SPECS {
+                if let Some(entry) = rt.get_mut(spec.id) {
+                    entry.is_loaded = false;
+                    entry.is_loading = false;
+                }
             }
+        } else if polish_changed || edit_changed {
+            let cur_polish = self.polish_llm.read().clone();
+            let cur_edit = self.edit_llm.read().clone();
+            let new_polish = if !polish_changed {
+                Arc::clone(&cur_polish)
+            } else if !llm_runtime_changed(&prev_edit, &next_polish) {
+                Arc::clone(&cur_edit)
+            } else {
+                build_llm_provider(&next_polish)
+            };
+            let new_edit = if !edit_changed {
+                cur_edit
+            } else if !llm_runtime_changed(&next_polish, &next_edit) {
+                Arc::clone(&new_polish)
+            } else if !llm_runtime_changed(&prev_polish, &next_edit) {
+                cur_polish
+            } else {
+                build_llm_provider(&next_edit)
+            };
+            *self.polish_llm.write() = new_polish;
+            *self.edit_llm.write() = new_edit;
+            if !next_embedded_needed {
+                let mut rt = self.model_runtime.lock();
+                for spec in LLM_MODEL_SPECS {
+                    if let Some(entry) = rt.get_mut(spec.id) {
+                        entry.is_loaded = false;
+                        entry.is_loading = false;
+                    }
+                }
+            }
+        }
+
+        if next_embedded_needed
+            && is_llm_spec_ready(llm_model_spec(&new_cfg.llm), &new_cfg.llm)
+            && (!prev_embedded_needed
+                || (polish_changed && uses_embedded_llm(&next_polish))
+                || (edit_changed && uses_embedded_llm(&next_edit)))
+        {
+            let orch_warm = Arc::clone(self);
+            tauri::async_runtime::spawn(async move {
+                orch_warm.preload_active_llm().await;
+            });
         }
 
         {
             let mut hud = self.hud.write();
             hud.shortcut_label = new_cfg.shortcut.display_label();
             hud.asr_model_label = short_asr_label(&new_cfg.asr);
-            hud.llm_model_label = short_llm_label(&new_cfg.llm);
+            hud.llm_model_label = if new_cfg.llm.polish_dictation {
+                short_llm_label(&next_polish)
+            } else {
+                short_llm_label(&next_edit)
+            };
             hud.asr_ready = is_asr_model_ready(&new_cfg.asr);
-            hud.llm_ready = is_llm_model_ready(&new_cfg.llm);
+            hud.llm_ready = is_llm_model_ready(&next_polish) || is_llm_model_ready(&next_edit);
         }
         self.emit_hud();
         self.emit_setup();
@@ -261,8 +348,13 @@ impl AppOrchestrator {
 
     pub async fn system_status(&self) -> SystemStatus {
         let perms = check_permissions();
+        let cfg = self.config.read().clone();
         let asr = self.asr.read().clone();
-        let llm = self.llm.read().clone();
+        let llm = if cfg.llm.polish_dictation {
+            self.polish_llm.read().clone()
+        } else {
+            self.edit_llm.read().clone()
+        };
         let (asr_health, llm_health) = tokio::join!(asr.health_check(), llm.health_check());
 
         {
@@ -419,8 +511,10 @@ mod tests {
     fn llm_runtime_changed_ignores_prompt_and_decoding_fields() {
         let base = LlmConfig::default();
         let mut prompt_only = base.clone();
-        prompt_only.temperature = 0.7;
+        prompt_only.edit_temperature = 0.7;
+        prompt_only.polish_temperature = 0.3;
         prompt_only.edit_reasoning = !base.edit_reasoning;
+        prompt_only.edit_enabled = !base.edit_enabled;
         prompt_only.polish_system_prompt = "custom".to_string();
         assert!(!llm_runtime_changed(&base, &prompt_only));
 

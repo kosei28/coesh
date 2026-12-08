@@ -35,8 +35,8 @@ pub fn get_selected_text(input_cfg: &InputConfig) -> Option<String> {
         {
             return Some(ax_text);
         }
-        if input_cfg.clipboard_fallback_for_selection {
-            return imp::get_selected_text_via_clipboard();
+        if input_cfg.use_clipboard_fallback {
+            return imp::get_selected_text_via_clipboard(input_cfg.restore_clipboard);
         }
         None
     }
@@ -65,6 +65,45 @@ pub fn get_surrounding_context(
         let _ = (max_before_chars, max_after_chars);
         None
     }
+}
+
+/// Try inserting `text` directly into the focused macOS text input via Accessibility (`AXSelectedText`),
+/// verifying via `AXValue` that the target app genuinely applied the change.
+/// Returns `false` if unsupported, secure, or unverified so callers can fall back cleanly to paste.
+pub(crate) fn try_insert_text_via_ax(text: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        imp::try_insert_text_via_ax(text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_direct_insert_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_ax_insertion_outcome(
+    prev_value: &str,
+    prev_selected: Option<&str>,
+    new_value: Option<&str>,
+    inserted: &str,
+) -> bool {
+    let Some(after) = new_value else {
+        return false;
+    };
+    if after != prev_value {
+        return true;
+    }
+    prev_selected == Some(inserted)
 }
 
 /// Convert a UTF-16 `(location, length)` range (as returned by macOS `AXSelectedTextRange`)
@@ -126,9 +165,13 @@ fn slice_surrounding_utf16(
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{slice_surrounding_utf16, SurroundingContext};
+    use super::{
+        is_direct_insert_role, slice_surrounding_utf16, verify_ax_insertion_outcome,
+        SurroundingContext,
+    };
     use crate::macos::paste::{
-        get_pasteboard_change_count, read_pasteboard_string, send_cmd_key, write_pasteboard_string,
+        get_pasteboard_change_count, read_pasteboard_string, restore_pasteboard, send_cmd_key,
+        snapshot_pasteboard,
     };
     use std::ffi::c_void;
     use std::time::Duration;
@@ -160,11 +203,28 @@ mod imp {
             attribute: CFStringRef,
             value: *mut CFTypeRef,
         ) -> AXError;
+        fn AXUIElementIsAttributeSettable(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            settable: *mut bool,
+        ) -> AXError;
+        fn AXUIElementSetAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: CFTypeRef,
+        ) -> AXError;
         fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> bool;
         fn CFStringCreateWithCString(
             alloc: CFAllocatorRef,
             c_str: *const i8,
             encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external_representation: bool,
         ) -> CFStringRef;
         fn CFStringGetTypeID() -> usize;
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
@@ -182,6 +242,18 @@ mod imp {
 
     fn make_cf_string(s: &std::ffi::CStr) -> CFStringRef {
         unsafe { CFStringCreateWithCString(std::ptr::null(), s.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
+    }
+
+    fn make_cf_string_from_str(s: &str) -> CFStringRef {
+        unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                s.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+                false,
+            )
+        }
     }
 
     fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
@@ -328,8 +400,69 @@ mod imp {
         }
     }
 
-    pub fn get_selected_text_via_clipboard() -> Option<String> {
-        let prev_text = read_pasteboard_string();
+    pub fn try_insert_text_via_ax(text: &str) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        unsafe {
+            let Some(focused) = copy_focused_element() else {
+                return false;
+            };
+            let ok = (|| {
+                if is_secure_field(focused) {
+                    return false;
+                }
+                let Some(role) = copy_string_attr(focused, c"AXRole") else {
+                    return false;
+                };
+                if !is_direct_insert_role(&role) {
+                    return false;
+                }
+
+                let attr_selected = make_cf_string(c"AXSelectedText");
+                let mut settable = false;
+                let settable_err =
+                    AXUIElementIsAttributeSettable(focused, attr_selected, &mut settable);
+                if settable_err != K_AX_ERROR_SUCCESS || !settable {
+                    CFRelease(attr_selected);
+                    return false;
+                }
+
+                // Require readable AXValue before writing so we can verify the app actually applied it.
+                let Some(prev_value) = copy_string_attr(focused, c"AXValue") else {
+                    CFRelease(attr_selected);
+                    return false;
+                };
+                let prev_selected = copy_string_attr(focused, c"AXSelectedText");
+
+                let cf_text = make_cf_string_from_str(text);
+                if cf_text.is_null() {
+                    CFRelease(attr_selected);
+                    return false;
+                }
+                let set_err = AXUIElementSetAttributeValue(focused, attr_selected, cf_text);
+                CFRelease(cf_text);
+                CFRelease(attr_selected);
+
+                if set_err != K_AX_ERROR_SUCCESS {
+                    return false;
+                }
+
+                let new_value = copy_string_attr(focused, c"AXValue");
+                verify_ax_insertion_outcome(
+                    &prev_value,
+                    prev_selected.as_deref(),
+                    new_value.as_deref(),
+                    text,
+                )
+            })();
+            CFRelease(focused as CFTypeRef);
+            ok
+        }
+    }
+
+    pub fn get_selected_text_via_clipboard(restore_clipboard: bool) -> Option<String> {
+        let prev_snapshot = restore_clipboard.then(snapshot_pasteboard);
         let before_count = get_pasteboard_change_count();
 
         if send_cmd_key(KEYCODE_C).is_err() {
@@ -346,11 +479,11 @@ mod imp {
             }
         }
 
-        // Always restore previous clipboard if we changed it
-        if get_pasteboard_change_count() != before_count
-            && let Some(prev) = prev_text
+        // Restore previous multi-type clipboard if enabled and we changed it
+        if let Some(prev) = prev_snapshot
+            && get_pasteboard_change_count() != before_count
         {
-            write_pasteboard_string(&prev);
+            restore_pasteboard(&prev);
         }
 
         copied.filter(|s| !s.trim().is_empty())
@@ -398,5 +531,45 @@ mod tests {
             after: "後文".to_string(),
         };
         assert_eq!(parts.non_empty_parts(), (None, Some("後文".to_string())));
+    }
+
+    #[test]
+    fn direct_ax_insertion_role_and_outcome_verification() {
+        assert!(is_direct_insert_role("AXTextField"));
+        assert!(is_direct_insert_role("AXTextArea"));
+        assert!(is_direct_insert_role("AXComboBox"));
+        assert!(is_direct_insert_role("AXSearchField"));
+        assert!(!is_direct_insert_role("AXSecureTextField"));
+        assert!(!is_direct_insert_role("AXWebArea"));
+        assert!(!is_direct_insert_role("AXGroup"));
+
+        // Mutated value counts as verified insertion.
+        assert!(verify_ax_insertion_outcome(
+            "こんにちは",
+            Some(""),
+            Some("こんにちは世界"),
+            "世界"
+        ));
+        // Unchanged value when replacing non-identical text is detected as silent no-op -> fallback.
+        assert!(!verify_ax_insertion_outcome(
+            "こんにちは",
+            Some(""),
+            Some("こんにちは"),
+            "世界"
+        ));
+        // Replacing selected text with identical text is validly unchanged.
+        assert!(verify_ax_insertion_outcome(
+            "こんにちは世界",
+            Some("世界"),
+            Some("こんにちは世界"),
+            "世界"
+        ));
+        // Unreadable post-write AXValue triggers fallback.
+        assert!(!verify_ax_insertion_outcome(
+            "こんにちは",
+            Some(""),
+            None,
+            "世界"
+        ));
     }
 }

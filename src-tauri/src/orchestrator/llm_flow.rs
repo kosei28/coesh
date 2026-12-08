@@ -170,9 +170,9 @@ impl AppOrchestrator {
                 selected_text: final_transcript.clone(),
                 instruction: POLISH_INSTRUCTION.to_string(),
                 system_prompt: cfg.llm.polish_system_prompt.clone(),
-                temperature: 0.0,
+                temperature: cfg.llm.polish_temperature,
                 reasoning: cfg.llm.polish_reasoning,
-                reasoning_budget_tokens: cfg.llm.reasoning_budget_tokens,
+                reasoning_budget_tokens: cfg.llm.polish_reasoning_budget_tokens,
                 context_before: ctx_before,
                 context_after: ctx_after,
                 history: Vec::new(),
@@ -222,7 +222,8 @@ impl AppOrchestrator {
         cfg: &AppConfig,
         llm: Arc<dyn LlmProvider>,
     ) {
-        if uses_embedded_llm(&cfg.llm) && !is_llm_model_ready(&cfg.llm) {
+        let edit_cfg = cfg.llm.resolved_edit_config();
+        if uses_embedded_llm(&edit_cfg) && !is_llm_model_ready(&edit_cfg) {
             self.key_intercept.store(INTERCEPT_NONE, Ordering::Release);
             self.show_error(
                 seq,
@@ -275,9 +276,9 @@ impl AppOrchestrator {
             selected_text: original.clone(),
             instruction: final_transcript.clone(),
             system_prompt: cfg.llm.edit_system_prompt.clone(),
-            temperature: cfg.llm.temperature,
+            temperature: cfg.llm.edit_temperature,
             reasoning: cfg.llm.edit_reasoning,
-            reasoning_budget_tokens: cfg.llm.reasoning_budget_tokens,
+            reasoning_budget_tokens: cfg.llm.edit_reasoning_budget_tokens,
             context_before: ctx_before,
             context_after: ctx_after,
             history: history.clone(),

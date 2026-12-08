@@ -85,7 +85,7 @@ pub const GEMMA_4_E4B_SPEC: LlmModelSpec = LlmModelSpec {
     display_name: "Gemma 4 E4B QAT",
     short_label: "Gemma 4 E4B",
     spec_label: "4B · Q4_0",
-    description: "文章整形・AI 編集用のローカルモデル",
+    description: "文章整形・テキスト編集用のローカルモデル",
     total_bytes: OFFICIAL_GEMMA_TOTAL_BYTES,
 };
 
@@ -125,6 +125,12 @@ pub fn uses_embedded_asr(cfg: &AsrConfig) -> bool {
 
 pub fn uses_embedded_llm(cfg: &LlmConfig) -> bool {
     cfg.provider == "embedded_llama_cpp"
+}
+
+/// Returns true when at least one enabled LLM feature (polish or edit) is bound to the embedded local model.
+pub fn needs_embedded_llm(cfg: &LlmConfig) -> bool {
+    (cfg.polish_dictation && uses_embedded_llm(&cfg.resolved_polish_config()))
+        || (cfg.edit_enabled && uses_embedded_llm(&cfg.resolved_edit_config()))
 }
 
 pub fn resolved_asr_repo(spec: AsrModelSpec, cfg: &AsrConfig) -> &str {

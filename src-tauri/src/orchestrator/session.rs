@@ -8,7 +8,7 @@ use crate::audio::{slice_has_speech, slice_rms};
 use crate::config::AppConfig;
 use crate::macos::hotkey::{INTERCEPT_CANCEL_ONLY, INTERCEPT_NONE, INTERCEPT_REVIEW};
 use crate::macos::selection::{get_selected_text, get_surrounding_context, SurroundingContext};
-use crate::models::{is_asr_model_ready, is_llm_model_ready, uses_embedded_asr, uses_embedded_llm};
+use crate::models::{is_asr_model_ready, is_llm_model_ready, short_llm_label};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,10 +25,15 @@ impl AppOrchestrator {
         let seq = self.session_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let cfg = self.config.read().clone();
 
-        if uses_embedded_asr(&cfg.asr) && !is_asr_model_ready(&cfg.asr) {
+        if !is_asr_model_ready(&cfg.asr) {
             self.open_settings_window(Some("models"));
             return;
         }
+
+        let polish_cfg = cfg.llm.resolved_polish_config();
+        let edit_cfg = cfg.llm.resolved_edit_config();
+        let can_edit = cfg.llm.edit_enabled && is_llm_model_ready(&edit_cfg);
+        let can_polish = cfg.llm.polish_dictation && is_llm_model_ready(&polish_cfg);
 
         // Wake GPU clocks and reset prefix hint immediately on hotkey press.
         {
@@ -47,7 +52,7 @@ impl AppOrchestrator {
             None => (None, None),
         };
 
-        let mut existing_edit = if carried_dictation.is_some() {
+        let mut existing_edit = if carried_dictation.is_some() || !can_edit {
             None
         } else {
             self.pending_edit.lock().take()
@@ -69,10 +74,20 @@ impl AppOrchestrator {
                 )
             } else {
                 let input_cfg = cfg.input.clone();
-                let want_context = cfg.llm.use_surrounding_context;
+                let want_edit_ctx = cfg.llm.edit_use_surrounding_context && can_edit;
+                let want_polish_ctx = cfg.llm.polish_use_surrounding_context && can_polish;
                 let (sel, ctx) = tokio::task::spawn_blocking(move || {
-                    let sel = get_selected_text(&input_cfg);
-                    let ctx = if want_context {
+                    let sel = if can_edit {
+                        get_selected_text(&input_cfg)
+                    } else {
+                        None
+                    };
+                    let want_ctx = if sel.is_some() {
+                        want_edit_ctx
+                    } else {
+                        want_polish_ctx
+                    };
+                    let ctx = if want_ctx {
                         get_surrounding_context(400, 200)
                     } else {
                         None
@@ -128,6 +143,11 @@ impl AppOrchestrator {
             hud.visible = true;
             hud.phase = HudPhase::Listening;
             hud.mode = mode;
+            hud.llm_model_label = if mode == SessionMode::Edit {
+                short_llm_label(&edit_cfg)
+            } else {
+                short_llm_label(&polish_cfg)
+            };
             hud.audio_level = 0.0;
             hud.committed_text = carried_dictation.clone().unwrap_or_default();
             hud.provisional_text.clear();
@@ -182,13 +202,18 @@ impl AppOrchestrator {
         mut stop_rx: oneshot::Receiver<()>,
     ) {
         let asr = self.asr.read().clone();
-        let llm = self.llm.read().clone();
+        let llm = if mode == SessionMode::Edit {
+            self.edit_llm.read().clone()
+        } else {
+            self.polish_llm.read().clone()
+        };
 
-        let will_polish_dictation = mode == SessionMode::Dictate
-            && cfg.llm.polish_dictation
-            && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
-        let will_run_edit = mode == SessionMode::Edit
-            && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
+        let polish_cfg = cfg.llm.resolved_polish_config();
+        let edit_cfg = cfg.llm.resolved_edit_config();
+        let will_polish_dictation =
+            mode == SessionMode::Dictate && cfg.llm.polish_dictation && is_llm_model_ready(&polish_cfg);
+        let will_run_edit =
+            mode == SessionMode::Edit && cfg.llm.edit_enabled && is_llm_model_ready(&edit_cfg);
 
         let build_spec_prefill = build_speculative_prefill_fn(
             mode,

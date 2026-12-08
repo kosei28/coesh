@@ -109,6 +109,14 @@ impl LlmProvider for OpenAiCompatLlmProvider {
     }
 
     async fn health_check(&self) -> ProviderHealth {
+        if self.endpoint.trim().is_empty() || self.model.trim().is_empty() {
+            return ProviderHealth {
+                ready: false,
+                provider: self.display_name().to_string(),
+                model: self.model.clone(),
+                detail: "Endpoint or model not configured".to_string(),
+            };
+        }
         let url = join_v1_endpoint(&self.endpoint, "models");
         let mut req = self.client.get(&url).timeout(Duration::from_secs(3));
         if let Some(key) = &self.api_key {
