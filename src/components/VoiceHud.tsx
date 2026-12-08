@@ -20,6 +20,19 @@ interface VoiceHudProps {
   state: HudState;
 }
 
+const CJK_OR_JP_RE = /[\u3000-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uFF00-\uFFEF]/;
+const LEADING_PUNCT_RE = /^[.,!?;:)\]}،؛؟…»”’]/;
+
+function needsSpaceBetween(left: string, right: string): boolean {
+  if (!left || !right) return false;
+  const lastChar = left[left.length - 1];
+  const firstChar = right[0];
+  if (/\s/.test(lastChar) || /\s/.test(firstChar)) return false;
+  if (CJK_OR_JP_RE.test(lastChar) || CJK_OR_JP_RE.test(firstChar)) return false;
+  if (LEADING_PUNCT_RE.test(firstChar)) return false;
+  return true;
+}
+
 export function VoiceHud(props: VoiceHudProps) {
   const [cardEl, setCardEl] = createSignal<HTMLElement | undefined>(undefined);
   let transcriptEl: HTMLDivElement | undefined;
@@ -329,7 +342,22 @@ export function VoiceHud(props: VoiceHudProps) {
               >
                 <span>{props.state.committedText}</span>
                 <Show when={props.state.provisionalText.length > 0}>
-                  <span>{props.state.provisionalText}</span>
+                  <Show
+                    when={needsSpaceBetween(
+                      props.state.committedText,
+                      props.state.provisionalText,
+                    )}
+                  >
+                    {" "}
+                  </Show>
+                  <span
+                    class={css({
+                      color: "fg.provisional",
+                      transition: "color 140ms ease-out",
+                    })}
+                  >
+                    {props.state.provisionalText}
+                  </span>
                 </Show>
               </Match>
 

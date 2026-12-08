@@ -3,7 +3,9 @@
 
 use crate::asr::metal_runtime::{MetalBuffer, MetalCommandBuffer, MetalComputeEncoder, MetalContext, MetalPipeline};
 use crate::asr::weight_pack::{CohereV2Config, PackedWeights, load_or_build_packed_weights};
-use crate::asr::{AsrProvider, ProviderHealth, TranscribeOptions, TranscriptionResult};
+use crate::asr::{
+    AsrProvider, ProviderHealth, TokenTiming, TranscribeOptions, TranscriptionResult,
+};
 use crate::config::AsrConfig;
 use crate::models::{asr_model_dir, asr_model_spec, is_asr_model_ready};
 use anyhow::{Context, Result, bail};
@@ -301,6 +303,7 @@ struct LoadedCohereMetal {
     audio_buf: MetalBuffer,
     tokens_buf: MetalBuffer,
     pred_tokens_buf: MetalBuffer,
+    align_buf: MetalBuffer,
     state_buf: MetalBuffer,
     enc_cos: MetalBuffer,
     enc_sin: MetalBuffer,
@@ -445,6 +448,7 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
                     return Ok(TranscriptionResult {
                         text: String::new(),
                         detected_language: opts_owned.language.clone(),
+                        tokens: Vec::new(),
                     });
                 }
             }
@@ -457,6 +461,7 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
                     return Ok(TranscriptionResult {
                         text: String::new(),
                         detected_language: opts_owned.language.clone(),
+                        tokens: Vec::new(),
                     });
                 }
             }
@@ -481,10 +486,12 @@ impl AsrProvider for EmbeddedCohereAsrProvider {
                     None => false,
                 }
             };
-            let text = run_inference(engine, &samples_owned, &opts_owned, &cancel_check)?;
+            let (text, tokens) =
+                run_inference_with_timings(engine, &samples_owned, &opts_owned, &cancel_check)?;
             Ok(TranscriptionResult {
                 text,
                 detected_language: opts_owned.language.clone(),
+                tokens,
             })
         })
         .await?
@@ -546,6 +553,7 @@ fn load_cohere_metal(dir: &Path) -> Result<LoadedCohereMetal> {
     let audio_buf = ctx.alloc_buffer(MAX_AUDIO_SAMPLES * 4)?;
     let tokens_buf = ctx.alloc_buffer(MAX_DECODE_STEPS * 4)?;
     let pred_tokens_buf = ctx.alloc_buffer(MAX_DECODE_STEPS * 4)?;
+    let align_buf = ctx.alloc_buffer(MAX_DECODE_STEPS * dl * dec_heads * 8)?;
     let state_buf = ctx.alloc_buffer(std::mem::size_of::<DecState>())?;
     let (enc_cos, enc_sin) = build_rope_tables(&ctx, max_t3 + 16, enc_hd, 10000.0)?;
     let (dec_cos, dec_sin) = build_rope_tables(&ctx, MAX_DECODE_STEPS + 16, dec_hd, 10000.0)?;
@@ -607,6 +615,7 @@ fn load_cohere_metal(dir: &Path) -> Result<LoadedCohereMetal> {
         audio_buf,
         tokens_buf,
         pred_tokens_buf,
+        align_buf,
         state_buf,
         enc_cos,
         enc_sin,
@@ -801,36 +810,54 @@ fn precompile_pipelines(ctx: &mut MetalContext, cfg: &CohereV2Config) -> Result<
     })
 }
 
+#[cfg(test)]
 fn run_inference(
     engine: &mut LoadedCohereMetal,
     samples: &[f32],
     opts: &TranscribeOptions,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<String> {
+    let (text, _) = run_inference_with_timings(engine, samples, opts, is_cancelled)?;
+    Ok(text)
+}
+
+fn run_inference_with_timings(
+    engine: &mut LoadedCohereMetal,
+    samples: &[f32],
+    opts: &TranscribeOptions,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(String, Vec<TokenTiming>)> {
     if samples.len() < HOP_SIZE * 2 || is_cancelled() {
-        return Ok(String::new());
+        return Ok((String::new(), Vec::new()));
     }
 
-    // Safety guard for clips > 35s passed directly: chunk at 35s energy valleys.
+    // Safety guard for clips > 35s passed directly: chunk at 35s boundaries.
     let max_single = MAX_CLIP_SECONDS * 16_000;
     if samples.len() > max_single {
         engine.prefix_hint = None;
         let mut parts = Vec::new();
+        let mut all_tokens = Vec::new();
         let mut pos = 0usize;
         while pos < samples.len() {
             if is_cancelled() {
-                return Ok(String::new());
+                return Ok((String::new(), Vec::new()));
             }
             let end = (pos + max_single).min(samples.len());
+            let offset_ms = (pos as u64 * 1000) / 16_000;
             engine.prefix_hint = None;
-            let txt = run_single_chunk(engine, &samples[pos..end], opts, is_cancelled)?;
+            let (txt, mut toks) =
+                run_single_chunk(engine, &samples[pos..end], opts, is_cancelled)?;
             if !txt.is_empty() {
                 parts.push(txt);
             }
+            for t in &mut toks {
+                t.time_ms += offset_ms;
+            }
+            all_tokens.extend(toks);
             pos = end;
         }
         engine.prefix_hint = None;
-        return Ok(crate::asr::join_transcript_segments(&parts));
+        return Ok((crate::asr::join_transcript_segments(&parts), all_tokens));
     }
 
     run_single_chunk(engine, samples, opts, is_cancelled)
@@ -876,10 +903,10 @@ fn run_single_chunk(
     samples: &[f32],
     opts: &TranscribeOptions,
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<String> {
+) -> Result<(String, Vec<TokenTiming>)> {
     let valid_frames = samples.len() / HOP_SIZE;
     if valid_frames < 2 {
-        return Ok(String::new());
+        return Ok((String::new(), Vec::new()));
     }
     let t1 = (valid_frames + 2) / 2;
     let t2 = (t1 + 1) / 2;
@@ -1023,7 +1050,7 @@ fn run_single_chunk(
             enc_gpu_ms = cb.gpu_elapsed_ms();
         }
         if cancelled || is_cancelled() {
-            return Ok(String::new());
+            return Ok((String::new(), Vec::new()));
         }
         verified_matched = matched;
 
@@ -1067,7 +1094,7 @@ fn run_single_chunk(
             )?;
 
             if cancelled || is_cancelled() {
-                return Ok(String::new());
+                return Ok((String::new(), Vec::new()));
             }
             read_generated_tokens(engine, prompt_len)
         }
@@ -1095,7 +1122,7 @@ fn run_single_chunk(
         )?;
 
         if cancelled || is_cancelled() {
-            return Ok(String::new());
+            return Ok((String::new(), Vec::new()));
         }
         read_generated_tokens(engine, prompt_len)
     };
@@ -1126,11 +1153,166 @@ fn run_single_chunk(
         );
     }
 
-    let decoded = engine
+    let audio_ms = (samples.len() as u64 * 1000) / 16_000;
+    let (decoded_text, timings) =
+        extract_token_timings(engine, prompt_len, &generated, t3, audio_ms)?;
+    Ok((decoded_text, timings))
+}
+
+/// Extract per-token audio timestamps (ms) from decoder cross-attention peak frames recorded
+/// during inference, pairing each decoded text piece with its monotonic audio timestamp.
+fn extract_token_timings(
+    engine: &LoadedCohereMetal,
+    prompt_len: usize,
+    generated: &[u32],
+    t3: usize,
+    audio_ms: u64,
+) -> Result<(String, Vec<TokenTiming>)> {
+    if generated.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    let decoded_raw = engine
         .tokenizer
-        .decode(&generated, true)
+        .decode(generated, true)
         .map_err(|e| anyhow::anyhow!("Tokenizer decode failed: {e}"))?;
-    Ok(decoded.trim().to_string())
+    let trimmed = decoded_raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+
+    let dl = engine.cfg.decoder_config.num_hidden_layers;
+    let heads = engine.cfg.decoder_config.num_attention_heads;
+    let per_tok = dl * heads;
+    let max_pos = (prompt_len - 1 + generated.len()).min(MAX_DECODE_STEPS);
+    let align_raw = unsafe { engine.align_buf.as_slice::<[f32; 2]>(max_pos * per_tok) };
+
+    // Estimate each token's audio frame using confidence-weighted median across sharp cross-attn
+    // heads in the upper half of decoder layers (which directly attend to the next predicted token).
+    let start_layer = dl / 2;
+    let mut raw_frames: Vec<(f32, f32)> = Vec::with_capacity(generated.len());
+    let mut candidates: Vec<(f32, f32)> = Vec::with_capacity(per_tok);
+    for i in 0..generated.len() {
+        let tok_pos = prompt_len - 1 + i;
+        if tok_pos >= max_pos {
+            raw_frames.push((t3.saturating_sub(1) as f32, 0.0));
+            continue;
+        }
+        let slice = &align_raw[tok_pos * per_tok..(tok_pos + 1) * per_tok];
+        let upper_slice = &slice[start_layer * heads..];
+        candidates.clear();
+        for &[frame, weight] in upper_slice {
+            if frame.is_finite() && weight.is_finite() && weight >= 0.08 {
+                candidates.push((frame.clamp(0.0, t3.saturating_sub(1) as f32), weight));
+            }
+        }
+        if candidates.is_empty() {
+            for &[frame, weight] in slice {
+                if frame.is_finite() && weight.is_finite() && weight > 0.0 {
+                    candidates.push((frame.clamp(0.0, t3.saturating_sub(1) as f32), weight));
+                }
+            }
+        }
+        // Drop attention-sink frame 0 if enough confident heads point past the first 2 frames
+        let non_sink_weight: f32 = candidates
+            .iter()
+            .filter(|&&(f, _)| f >= 2.0)
+            .map(|&(_, w)| w)
+            .sum();
+        let total_weight: f32 = candidates.iter().map(|&(_, w)| w).sum();
+        if i > 0 && non_sink_weight >= total_weight * 0.35 {
+            candidates.retain(|&(f, _)| f >= 2.0);
+        }
+
+        if candidates.is_empty() {
+            let fallback = raw_frames.last().map(|&(f, _)| f).unwrap_or(0.0);
+            raw_frames.push((fallback, 0.0));
+            continue;
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let sum_w: f32 = candidates.iter().map(|&(_, w)| w).sum();
+        let half_w = sum_w * 0.5;
+        let mut acc = 0.0f32;
+        let mut med = candidates[candidates.len() / 2].0;
+        let mut max_w = 0.0f32;
+        for &(f, w) in &candidates {
+            if w > max_w {
+                max_w = w;
+            }
+            acc += w;
+            if acc >= half_w {
+                med = f;
+                break;
+            }
+        }
+        raw_frames.push((med, max_w));
+    }
+
+    // 3-point median filter to remove single-token punctuation jumps, then monotonic clamp
+    let n = raw_frames.len();
+    let mut smooth_ms: Vec<u64> = Vec::with_capacity(n);
+    let mut prev_ms = 0u64;
+    for i in 0..n {
+        let f = if n >= 3 && i > 0 && i + 1 < n {
+            let mut tri = [raw_frames[i - 1].0, raw_frames[i].0, raw_frames[i + 1].0];
+            tri.sort_by(|a, b| a.total_cmp(b));
+            tri[1]
+        } else {
+            raw_frames[i].0
+        };
+        // 1 encoder frame = 8 * HOP_SIZE (1280 samples) = 80 ms at 16 kHz
+        let ms = ((f * 80.0).round() as u64).min(audio_ms);
+        let mono = ms.max(prev_ms);
+        prev_ms = mono;
+        smooth_ms.push(mono);
+    }
+
+    // Map token IDs to UTF-8 text slices so concatenating `timings` equals `trimmed`!
+    let mut timings = Vec::with_capacity(n);
+    let mut prev_decoded = String::new();
+    for i in 0..n {
+        let cur = engine
+            .tokenizer
+            .decode(&generated[..=i], true)
+            .unwrap_or_default();
+        if cur.ends_with('\u{FFFD}') {
+            continue;
+        }
+        let cur_t = cur.trim_start();
+        if cur_t.len() > prev_decoded.len() && cur_t.starts_with(&prev_decoded) {
+            let piece = cur_t[prev_decoded.len()..].to_string();
+            if !piece.is_empty() {
+                timings.push(TokenTiming {
+                    text: piece,
+                    time_ms: smooth_ms[i],
+                    confidence: raw_frames[i].1,
+                });
+                prev_decoded = cur_t.to_string();
+            }
+        }
+    }
+    // Trim any trailing whitespace from the final piece to match `trimmed`
+    while let Some(last) = timings.last_mut() {
+        let trimmed_end = last.text.trim_end().to_string();
+        if trimmed_end.is_empty() {
+            timings.pop();
+        } else {
+            last.text = trimmed_end;
+            break;
+        }
+    }
+    let joined: String = timings.iter().map(|t| t.text.as_str()).collect();
+    if joined != trimmed {
+        // Fallback if tokenizer normalization altered prefix bytes
+        timings.clear();
+        let last_ms = smooth_ms.last().copied().unwrap_or(audio_ms);
+        timings.push(TokenTiming {
+            text: trimmed.clone(),
+            time_ms: last_ms,
+            confidence: raw_frames.last().map(|&(_, c)| c).unwrap_or(0.0),
+        });
+    }
+
+    Ok((trimmed, timings))
 }
 
 fn read_generated_tokens(engine: &LoadedCohereMetal, prompt_len: usize) -> Vec<u32> {
@@ -1721,6 +1903,14 @@ fn encode_decoder_block_layers(
         enc.set_buffer(&e.state_buf, 0, 4);
         enc.set_bytes(&s_i32, 5);
         enc.set_bytes(&eps, 6);
+        enc.set_buffer(&e.align_buf, 0, 7);
+        let align_info: [i32; 4] = [
+            layer_idx as i32,
+            dc.num_hidden_layers as i32,
+            pos0 as i32,
+            0,
+        ];
+        enc.set_bytes(&align_info, 8);
         enc.dispatch_threadgroups((dc.num_attention_heads, rows, 1), (512, 1, 1));
 
         encode_gemv_q4_block(
@@ -1862,6 +2052,9 @@ fn encode_decoder_steps(
                 enc.set_buffer(&e.state_buf, 0, 4);
                 enc.set_bytes(&s_i32, 5);
                 enc.set_bytes(&eps, 6);
+                enc.set_buffer(&e.align_buf, 0, 7);
+                let align_info: [i32; 4] = [layer_idx as i32, dc.num_hidden_layers as i32, -1, 0];
+                enc.set_bytes(&align_info, 8);
                 enc.dispatch_threadgroups((dc.num_attention_heads, 1, 1), (512, 1, 1));
 
                 encode_gemv_q4(
@@ -2179,6 +2372,217 @@ mod tests {
                 );
                 assert_eq!(txt_full, cold_ja25_text);
             }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_cross_attn_alignment() {
+        let part1 = decode_wav_to_f32(&std::fs::read("/tmp/probe_p1.wav").expect("p1")).unwrap();
+        let part2 = decode_wav_to_f32(&std::fs::read("/tmp/probe_p2.wav").expect("p2")).unwrap();
+        // Deterministic band-limited pink-ish cafe noise (RMS ~ 0.035 — well above normal VAD threshold!)
+        let make_noise = |secs: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(secs * 16_000);
+            let mut state: u64 = 0x1234_5678_9abc_def0;
+            let mut lp = 0.0f32;
+            for _ in 0..(secs * 16_000) {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let w = (((state >> 33) as i32) as f32 / (i32::MAX as f32)) * 0.08;
+                lp = lp * 0.85 + w * 0.15;
+                out.push(lp);
+            }
+            out
+        };
+        let noise_5s = make_noise(5);
+
+        let mut speech_noise_speech = Vec::new();
+        speech_noise_speech.extend_from_slice(&part1);
+        speech_noise_speech.extend_from_slice(&noise_5s);
+        speech_noise_speech.extend_from_slice(&part2);
+
+        let mut speech_trailing_noise = Vec::new();
+        speech_trailing_noise.extend_from_slice(&part1);
+        speech_trailing_noise.extend_from_slice(&noise_5s);
+
+        let p1_ms = (part1.len() as u64 * 1000) / 16_000;
+        let p2_start_ms = ((part1.len() + noise_5s.len()) as u64 * 1000) / 16_000;
+        println!("Part1: 0..{p1_ms}ms, Noise: {p1_ms}..{p2_start_ms}ms, Part2: {p2_start_ms}..{}ms", (speech_noise_speech.len() as u64 * 1000) / 16_000);
+
+        let opts = TranscribeOptions {
+            language: Some("ja".to_string()),
+            output_mode: "clean".to_string(),
+            is_provisional: true,
+        };
+        for (label, model_key) in [
+            ("nano", "CohereLabs/cohere-transcribe-2.0-nano"),
+            ("2b", "CohereLabs/cohere-transcribe-2.0"),
+        ] {
+            let cfg = AsrConfig {
+                model: model_key.to_string(),
+                ..AsrConfig::default()
+            };
+            let dir = asr_model_dir(&cfg);
+            if !dir.join(OFFICIAL_COHERE_WEIGHTS_FILE).exists() {
+                continue;
+            }
+            let mut engine = load_cohere_metal(&dir).expect("load");
+            println!("\n=== {label} ===");
+
+            engine.prefix_hint = None;
+            let (txt_n, toks_n) =
+                run_inference_with_timings(&mut engine, &noise_5s, &opts, &|| false).unwrap();
+            println!("[pure 5s noise] text={txt_n:?} toks={}", toks_n.len());
+
+            engine.prefix_hint = None;
+            let (txt_tr, toks_tr) =
+                run_inference_with_timings(&mut engine, &speech_trailing_noise, &opts, &|| false)
+                    .unwrap();
+            let last_ms_tr = toks_tr.last().map(|t| t.time_ms).unwrap_or(0);
+            println!(
+                "[speech + 5s trailing noise (total={}ms)] last_tok_ms={last_ms_tr}ms text={txt_tr:?}",
+                (speech_trailing_noise.len() as u64 * 1000) / 16_000
+            );
+
+            engine.prefix_hint = None;
+            let (txt_gap, toks_gap) =
+                run_inference_with_timings(&mut engine, &speech_noise_speech, &opts, &|| false)
+                    .unwrap();
+            println!("[speech + 5s noise + speech] text={txt_gap:?}");
+            for t in &toks_gap {
+                print!("[{}@{}ms] ", t.text, t.time_ms);
+            }
+            println!();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_streaming_e2e_gpu() {
+        use crate::asr::streaming::{AudioMutation, RollingAudioBuffer, StreamingSession};
+
+        let make_noise = |secs: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(secs * 16_000);
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut lp = 0.0f32;
+            for _ in 0..(secs * 16_000) {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let w = (((state >> 33) as i32) as f32 / (i32::MAX as f32)) * 0.08;
+                lp = lp * 0.85 + w * 0.15;
+                out.push(lp);
+            }
+            out
+        };
+
+        let p1 = decode_wav_to_f32(&std::fs::read("/tmp/probe_p1.wav").expect("p1")).unwrap();
+        let p2 = decode_wav_to_f32(&std::fs::read("/tmp/probe_p2.wav").expect("p2")).unwrap();
+        let long_ja = decode_wav_to_f32(&std::fs::read("/tmp/probe_long.wav").expect("long")).unwrap();
+
+        let opts = TranscribeOptions {
+            language: Some("ja".to_string()),
+            output_mode: "clean".to_string(),
+            is_provisional: true,
+        };
+
+        let run_stream_sim = |engine: &mut LoadedCohereMetal, name: &str, stream: &[f32]| -> (String, u64, usize, usize) {
+            let mut buf = RollingAudioBuffer::new();
+            let mut sess = StreamingSession::new(None, 35_000);
+            let mut max_win_ms = 0u64;
+            let mut commit_count = 0usize;
+            let mut compact_count = 0usize;
+            let mut latencies = Vec::new();
+            engine.prefix_hint = None;
+
+            for (tick, chunk) in stream.chunks(8_000).enumerate() {
+                buf.push(chunk);
+                if buf.duration_ms() < 400 {
+                    continue;
+                }
+                let (rev, snap) = buf.snapshot();
+                let win_ms = (snap.len() as u64 * 1000) / 16_000;
+                max_win_ms = max_win_ms.max(win_ms);
+                let t0 = Instant::now();
+                let (text, tokens) =
+                    run_inference_with_timings(engine, &snap, &opts, &|| false).unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                latencies.push(ms);
+                let res = TranscriptionResult {
+                    text,
+                    detected_language: Some("ja".into()),
+                    tokens,
+                };
+                let upd = sess.on_live_result(&snap, &res);
+                buf.mark_covered(rev, snap.len());
+                if buf.apply_mutation(rev, &upd.mutation) {
+                    engine.prefix_hint = None;
+                    if let AudioMutation::DropFront { cut_samples } = upd.mutation {
+                        if upd.newly_committed.is_some() {
+                            commit_count += 1;
+                            println!(
+                                "  [{name} t={:.1}s] COMMIT ({:.1}ms, win={win_ms}ms->{}ms): {:?}",
+                                (tick + 1) as f64 * 0.5,
+                                ms,
+                                buf.duration_ms(),
+                                upd.newly_committed.as_deref().unwrap_or("")
+                            );
+                        } else {
+                            compact_count += 1;
+                            println!(
+                                "  [{name} t={:.1}s] TRIM NOISE ({:.1}ms, cut={}ms, win->{}ms)",
+                                (tick + 1) as f64 * 0.5,
+                                ms,
+                                (cut_samples as u64 * 1000) / 16_000,
+                                buf.duration_ms()
+                            );
+                        }
+                    }
+                }
+            }
+            let tail = buf.take_all();
+            let final_text = if tail.len() >= 1_600 {
+                let (t, _) = run_inference_with_timings(engine, &tail, &opts, &|| false).unwrap();
+                sess.finalize(Some(&t))
+            } else {
+                sess.finalize(None)
+            };
+            let avg_ms = latencies.iter().sum::<f64>() / latencies.len().max(1) as f64;
+            println!(
+                "  [{name} DONE] max_win={max_win_ms}ms commits={commit_count} compacts={compact_count} avg_tick={avg_ms:.1}ms\n  => {final_text}"
+            );
+            (final_text, max_win_ms, commit_count, compact_count)
+        };
+
+        // Build Scenario A: 4s loud cafe noise + ~35s multi-sentence speech (= 39s > 35s model limit!)
+        let mut scen_a = make_noise(4);
+        scen_a.extend_from_slice(&long_ja);
+
+        // Build Scenario B: p1 (1.8s) + 8s loud cafe noise + p2 (2.3s) (= 12.1s)
+        let mut scen_b = Vec::new();
+        scen_b.extend_from_slice(&p1);
+        scen_b.extend_from_slice(&make_noise(8));
+        scen_b.extend_from_slice(&p2);
+
+        for (label, model_key) in [
+            ("nano", "CohereLabs/cohere-transcribe-2.0-nano"),
+            ("2b", "CohereLabs/cohere-transcribe-2.0"),
+        ] {
+            let cfg = AsrConfig {
+                model: model_key.to_string(),
+                ..AsrConfig::default()
+            };
+            let dir = asr_model_dir(&cfg);
+            if !dir.join(OFFICIAL_COHERE_WEIGHTS_FILE).exists() {
+                continue;
+            }
+            let mut engine = load_cohere_metal(&dir).expect("load");
+            println!("\n================ {label} ================");
+            let (txt_a, max_a, commits_a, _) = run_stream_sim(&mut engine, "A:4sNoise+35sSpeech", &scen_a);
+            assert!(max_a < 20_000, "{label} Scenario A active window stayed compact ({max_a}ms)");
+            assert!(commits_a >= 2, "{label} Scenario A committed incrementally ({commits_a})");
+            assert!(txt_a.contains("天気") && txt_a.contains("25秒") || txt_a.contains("二十五秒"));
+
+            let (txt_b, max_b, _, compacts_b) = run_stream_sim(&mut engine, "B:MidSentence8sCafeNoise", &scen_b);
+            assert!(compacts_b >= 1 || max_b < 8_000, "{label} Scenario B compacted/trimmed 8s noisy pause");
+            assert!(txt_b.contains("会議") && (txt_b.contains("3時") || txt_b.contains("三時")));
         }
     }
 }

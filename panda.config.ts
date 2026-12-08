@@ -84,7 +84,7 @@ export default defineConfig({
           },
           fg: {
             primary: { value: "#F5F7FA" },
-            provisional: { value: "rgba(245, 247, 250, 0.72)" },
+            provisional: { value: "rgba(245, 247, 250, 0.54)" },
             muted: { value: "rgba(226, 232, 240, 0.62)" },
             subtle: { value: "rgba(226, 232, 240, 0.42)" },
           },

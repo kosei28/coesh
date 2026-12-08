@@ -121,6 +121,7 @@ impl AsrProvider for OpenAiCompatAsrProvider {
         Ok(TranscriptionResult {
             text: parsed.text.trim().to_string(),
             detected_language: parsed.language,
+            tokens: Vec::new(),
         })
     }
 }

@@ -1,6 +1,7 @@
 pub mod embedded_cohere;
 pub mod metal_runtime;
 pub mod openai_compat;
+pub mod streaming;
 pub mod weight_pack;
 
 use crate::audio::encode_wav_16k_mono;
@@ -24,10 +25,20 @@ pub struct TranscribeOptions {
     pub is_provisional: bool,
 }
 
+/// A decoded text piece paired with its estimated audio timestamp (in ms relative to chunk start).
+#[derive(Debug, Clone)]
+pub struct TokenTiming {
+    pub text: String,
+    pub time_ms: u64,
+    pub confidence: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct TranscriptionResult {
     pub text: String,
     pub detected_language: Option<String>,
+    /// Per-token audio timestamps extracted from decoder cross-attention (empty for remote APIs).
+    pub tokens: Vec<TokenTiming>,
 }
 
 #[async_trait]
@@ -118,7 +129,10 @@ fn needs_space_between(left: &str, right: &str) -> bool {
     if is_cjk_or_jp(last_char) || is_cjk_or_jp(first_char) {
         return false;
     }
-    if matches!(first_char, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}') {
+    if matches!(
+        first_char,
+        '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '،' | '؛' | '؟' | '…' | '»' | '”' | '’'
+    ) {
         return false;
     }
     true

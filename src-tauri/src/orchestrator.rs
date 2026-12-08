@@ -1,8 +1,8 @@
+use crate::asr::streaming::{AudioMutation, RollingAudioBuffer, StreamingSession};
 use crate::asr::{
-    build_asr_provider, join_transcript_segments, AsrProvider, ProviderHealth, TranscribeOptions,
+    build_asr_provider, AsrProvider, ProviderHealth, TranscribeOptions,
 };
 use crate::audio::capture::AudioCapture;
-use crate::audio::vad::{NaturalSegmenter, SegmentEvent};
 use crate::config::{save_config, ActiveShortcuts, AppConfig, InputConfig, ShortcutConfig};
 use crate::llm::{build_llm_provider, EditRequest, EditTurn, LlmProvider, StreamEvent};
 use crate::macos::hotkey::{
@@ -22,7 +22,7 @@ use crate::models::{
 use parking_lot::RwLock;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -995,58 +995,81 @@ impl AppOrchestrator {
         let asr = self.asr.read().clone();
         let llm = self.llm.read().clone();
 
-        let mut segmenter = NaturalSegmenter::new(cfg.vad.clone());
-        let initial_segments = match carried_dictation {
-            Some(prev) if !prev.trim().is_empty() => vec![prev],
-            _ => Vec::new(),
-        };
-        let committed_segments = Arc::new(Mutex::new(initial_segments));
-        let segment_epoch = Arc::new(AtomicU64::new(0));
-        let last_provisional_samples = Arc::new(AtomicUsize::new(0));
-        let provisional_busy = Arc::new(AtomicBool::new(false));
+        let rolling_audio = Arc::new(parking_lot::Mutex::new(RollingAudioBuffer::new()));
+        let streaming = Arc::new(parking_lot::Mutex::new(StreamingSession::new(
+            carried_dictation,
+            cfg.vad.max_chunk_ms,
+        )));
         let released = Arc::new(AtomicBool::new(false));
-        let latest_provisional_audio = Arc::new(parking_lot::Mutex::new(None::<Vec<f32>>));
+        let worker_notify = Arc::new(tokio::sync::Notify::new());
 
-        let (commit_tx, mut commit_rx) = mpsc::unbounded_channel::<(usize, Vec<f32>)>();
-
-        let commit_worker = {
+        // Single continuous streaming ASR worker:
+        // - Transcribes the active rolling window as new speech arrives
+        // - Incrementally commits stable earlier clauses/sentences while retaining the recent tail
+        // - Automatically trims/compacts ASR-unrecognized spans (works even in noisy rooms!)
+        let asr_worker = {
             let orch = Arc::clone(&self);
             let asr = Arc::clone(&asr);
-            let committed_segments = Arc::clone(&committed_segments);
+            let rolling_audio = Arc::clone(&rolling_audio);
+            let streaming = Arc::clone(&streaming);
             let released_ref = Arc::clone(&released);
-            let opts = TranscribeOptions {
+            let notify = Arc::clone(&worker_notify);
+            let live_opts = TranscribeOptions {
                 language: cfg.asr.language.clone(),
                 output_mode: cfg.asr.output_mode.clone(),
-                is_provisional: false,
+                is_provisional: true,
             };
             tauri::async_runtime::spawn(async move {
                 let mut first_error: Option<String> = None;
-                while let Some((chunk_idx, samples)) = commit_rx.recv().await {
-                    info!(chunk_idx, samples = samples.len(), "Transcribing checkpoint segment");
-                    match asr.transcribe_samples(&samples, &opts).await {
+                loop {
+                    notify.notified().await;
+                    if released_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (rev, snap) = {
+                        let buf = rolling_audio.lock();
+                        if buf.len() < 3_200 {
+                            continue;
+                        }
+                        buf.snapshot()
+                    };
+                    let snap_len = snap.len();
+                    match asr.transcribe_samples(&snap, &live_opts).await {
                         Ok(res) => {
-                            info!(chunk_idx, text = %res.text, "ASR checkpoint result");
-                            if !res.text.is_empty() {
-                                let merged = {
-                                    let mut segs = committed_segments.lock().await;
-                                    if chunk_idx < segs.len() {
-                                        segs[chunk_idx] = res.text;
-                                    } else {
-                                        segs.push(res.text);
-                                    }
-                                    join_transcript_segments(&segs)
-                                };
-                                if !released_ref.load(Ordering::Acquire) {
-                                    {
-                                        let mut hud = orch.hud.write();
-                                        hud.committed_text = merged;
-                                    }
-                                    orch.emit_hud();
+                            if released_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let update = {
+                                let mut sess = streaming.lock();
+                                sess.on_live_result(&snap, &res)
+                            };
+                            let mutated = {
+                                let mut buf = rolling_audio.lock();
+                                buf.mark_covered(rev, snap_len);
+                                buf.apply_mutation(rev, &update.mutation)
+                            };
+                            if mutated {
+                                asr.reset_session_hint();
+                                if let AudioMutation::DropFront { cut_samples } = update.mutation {
+                                    info!(
+                                        cut_ms = (cut_samples as u64 * 1000) / 16_000,
+                                        committed = ?update.newly_committed,
+                                        tail_ms = rolling_audio.lock().duration_ms(),
+                                        "Streaming window advanced"
+                                    );
                                 }
+                            }
+                            if !released_ref.load(Ordering::Acquire) {
+                                {
+                                    let mut hud = orch.hud.write();
+                                    hud.committed_text = update.committed_text;
+                                    hud.provisional_text = update.provisional_text;
+                                }
+                                orch.emit_hud();
                             }
                         }
                         Err(err) => {
-                            warn!("Checkpoint segment transcription error: {err}");
+                            warn!("Streaming live ASR error: {err}");
                             if first_error.is_none() {
                                 first_error = Some(err.to_string());
                             }
@@ -1058,168 +1081,81 @@ impl AppOrchestrator {
         };
 
         let mut last_level_emit = Instant::now();
+        let mut last_trigger = Instant::now();
         let mut received_samples: usize = 0;
         let mut peak_level: f32 = 0.0;
         let mut voiced_frames: usize = 0;
         let mut total_frames: usize = 0;
+        let mut saw_sound_since_trigger = false;
+        let trigger_interval = Duration::from_millis(cfg.vad.provisional_interval_ms.max(200));
 
         loop {
             tokio::select! {
                 _ = &mut stop_rx => {
                     released.store(true, Ordering::Release);
-                    latest_provisional_audio.lock().take();
                     asr.cancel_provisional();
+                    worker_notify.notify_one();
                     while let Ok(samples) = audio_rx.try_recv() {
                         received_samples += samples.len();
-                        for ev in segmenter.push_samples(&samples) {
-                            if let SegmentEvent::Committed(seg) = ev {
-                                segment_epoch.fetch_add(1, Ordering::SeqCst);
-                                last_provisional_samples.store(0, Ordering::SeqCst);
-                                let optimistic = {
-                                    let mut hud = self.hud.write();
-                                    std::mem::take(&mut hud.provisional_text)
-                                };
-                                let chunk_idx = {
-                                    let mut segs = committed_segments.lock().await;
-                                    let idx = segs.len();
-                                    segs.push(optimistic);
-                                    idx
-                                };
-                                let _ = commit_tx.send((chunk_idx, seg));
-                            }
-                        }
+                        rolling_audio.lock().push(&samples);
                     }
                     break;
                 }
                 maybe_samples = audio_rx.recv() => {
                     let Some(samples) = maybe_samples else {
                         released.store(true, Ordering::Release);
-                        latest_provisional_audio.lock().take();
                         asr.cancel_provisional();
+                        worker_notify.notify_one();
                         break;
                     };
                     received_samples += samples.len();
-                    for ev in segmenter.push_samples(&samples) {
-                        match ev {
-                            SegmentEvent::AudioLevel(level) => {
-                                total_frames += 1;
-                                if level >= ((cfg.vad.speech_rms_threshold / 0.12).sqrt()) {
-                                    voiced_frames += 1;
-                                }
-                                if level > peak_level {
-                                    peak_level = level;
-                                }
-                                if last_level_emit.elapsed() >= Duration::from_millis(33) {
-                                    last_level_emit = Instant::now();
-                                    self.hud.write().audio_level = level;
-                                    self.emit_hud();
-                                }
-                            }
-                            SegmentEvent::Provisional(seg_samples) => {
-                                *latest_provisional_audio.lock() = Some(seg_samples);
-                                if !provisional_busy.swap(true, Ordering::AcqRel) {
-                                    let orch = Arc::clone(&self);
-                                    let asr = Arc::clone(&asr);
-                                    let busy = Arc::clone(&provisional_busy);
-                                    let epoch_ref = Arc::clone(&segment_epoch);
-                                    let prov_samples_ref = Arc::clone(&last_provisional_samples);
-                                    let released_ref = Arc::clone(&released);
-                                    let latest_audio = Arc::clone(&latest_provisional_audio);
-                                    let opts = TranscribeOptions {
-                                        language: cfg.asr.language.clone(),
-                                        output_mode: cfg.asr.output_mode.clone(),
-                                        is_provisional: true,
-                                    };
-                                    tauri::async_runtime::spawn(async move {
-                                        loop {
-                                            if released_ref.load(Ordering::Acquire) {
-                                                break;
-                                            }
-                                            let next_samples = latest_audio.lock().take();
-                                            let Some(seg_samples) = next_samples else {
-                                                break;
-                                            };
-                                            let sample_len = seg_samples.len();
-                                            let epoch_at_start = epoch_ref.load(Ordering::SeqCst);
-                                            match asr.transcribe_samples(&seg_samples, &opts).await {
-                                                Ok(res) => {
-                                                    if !released_ref.load(Ordering::Acquire)
-                                                        && epoch_ref.load(Ordering::SeqCst) == epoch_at_start
-                                                        && !res.text.is_empty()
-                                                    {
-                                                        prov_samples_ref.store(sample_len, Ordering::SeqCst);
-                                                        orch.hud.write().provisional_text = res.text;
-                                                        orch.emit_hud();
-                                                    }
-                                                }
-                                                Err(err) => {
-                                                    warn!("Live ASR transcription error: {err}");
-                                                }
-                                            }
-                                        }
-                                        busy.store(false, Ordering::Release);
-                                    });
-                                }
-                            }
-                            SegmentEvent::Committed(seg_samples) => {
-                                // Optimistically promote current live text into `committed_text`
-                                // BEFORE clearing `provisional_text`, so the checkpoint never
-                                // flashes blank. Cancel any stale in-flight provisional decode
-                                // immediately so the checkpoint commit never waits behind it.
-                                segment_epoch.fetch_add(1, Ordering::SeqCst);
-                                latest_provisional_audio.lock().take();
-                                asr.cancel_provisional();
-                                let covered_samples = last_provisional_samples.swap(0, Ordering::SeqCst);
-                                let optimistic = self.hud.read().provisional_text.clone();
-                                let already_covered = !optimistic.is_empty()
-                                    && covered_samples > 0
-                                    && covered_samples <= seg_samples.len()
-                                    && !slice_has_speech(
-                                        &seg_samples[covered_samples..],
-                                        cfg.vad.speech_rms_threshold,
-                                    );
-                                let (chunk_idx, merged) = {
-                                    let mut segs = committed_segments.lock().await;
-                                    let idx = segs.len();
-                                    segs.push(optimistic);
-                                    (idx, join_transcript_segments(&segs))
-                                };
-                                {
-                                    let mut hud = self.hud.write();
-                                    hud.committed_text = merged;
-                                    hud.provisional_text.clear();
-                                }
-                                self.emit_hud();
-                                if already_covered {
-                                    asr.reset_session_hint();
-                                    info!(
-                                        chunk_idx,
-                                        samples = seg_samples.len(),
-                                        "Seamless 0ms checkpoint commit (live preview already up to date)"
-                                    );
-                                } else {
-                                    let _ = commit_tx.send((chunk_idx, seg_samples));
-                                }
-                            }
-                            SegmentEvent::Final(seg_samples) => {
-                                segment_epoch.fetch_add(1, Ordering::SeqCst);
-                                let chunk_idx = {
-                                    let mut segs = committed_segments.lock().await;
-                                    let idx = segs.len();
-                                    segs.push(String::new());
-                                    idx
-                                };
-                                let _ = commit_tx.send((chunk_idx, seg_samples));
-                            }
+                    let rms = slice_rms(&samples);
+                    let level = ((rms / 0.12).sqrt()).clamp(0.0, 1.0);
+                    total_frames += 1;
+                    if rms >= cfg.vad.speech_rms_threshold {
+                        voiced_frames += 1;
+                        saw_sound_since_trigger = true;
+                    } else if rms >= 0.0012 {
+                        saw_sound_since_trigger = true;
+                    }
+                    if level > peak_level {
+                        peak_level = level;
+                    }
+                    if last_level_emit.elapsed() >= Duration::from_millis(33) {
+                        last_level_emit = Instant::now();
+                        self.hud.write().audio_level = level;
+                        self.emit_hud();
+                    }
+
+                    let buf_ms = {
+                        let mut buf = rolling_audio.lock();
+                        buf.push(&samples);
+                        buf.duration_ms()
+                    };
+
+                    if last_trigger.elapsed() >= trigger_interval
+                        && buf_ms >= cfg.vad.min_speech_ms
+                    {
+                        let has_pending_text = !streaming.lock().provisional_text().is_empty();
+                        // Trigger when new audio activity occurred, OR when uncommitted text is
+                        // waiting to settle/compact during a pause (works in quiet & noisy rooms!).
+                        if saw_sound_since_trigger || has_pending_text {
+                            last_trigger = Instant::now();
+                            saw_sound_since_trigger = false;
+                            worker_notify.notify_one();
+                        } else if buf_ms >= 2_500 {
+                            // Pure digital silence with zero text: trim front locally without waking GPU
+                            let keep = (crate::asr::streaming::PRE_ROLL_MS as usize) * 16;
+                            let mut buf = rolling_audio.lock();
+                            let rev = buf.rev();
+                            let cut = buf.len().saturating_sub(keep);
+                            buf.apply_mutation(rev, &AudioMutation::DropFront { cut_samples: cut });
                         }
                     }
                 }
             }
         }
 
-        // Snapshot already-recognized live text and covered sample count immediately upon release.
-        let live_provisional = self.hud.read().provisional_text.clone();
-        let covered_tail_samples = last_provisional_samples.load(Ordering::SeqCst);
         let will_polish_dictation = mode == SessionMode::Dictate
             && cfg.llm.polish_dictation
             && (!uses_embedded_llm(&cfg.llm) || is_llm_model_ready(&cfg.llm));
@@ -1234,63 +1170,46 @@ impl AppOrchestrator {
             self.hud.write().audio_level = 0.0;
         }
 
-        drop(commit_tx);
-        let mut asr_error = commit_worker.await.ok().flatten();
+        let mut asr_error = asr_worker.await.ok().flatten();
 
-        let mut all_segments = committed_segments.lock().await.clone();
-
-        // Check if any buffered tail after the last checkpoint still has speech not yet covered
-        // by `live_provisional` (e.g. short utterance, words spoken right before release, or speech
-        // right after a 25s/35s checkpoint). If `live_provisional` already covered all voiced tail
-        // audio, reuse it in 0ms without running ASR again.
+        // Finalize only the short uncommitted tail! If live streaming already covered or settled
+        // it with no new speech after the last preview, reuse it in 0ms without another GPU call.
         let mut fallback_samples: usize = 0;
-        let flushed_tail = segmenter.flush();
-        let tail_already_covered = match &flushed_tail {
-            Some(SegmentEvent::Final(tail)) => {
-                !live_provisional.trim().is_empty()
-                    && covered_tail_samples > 0
-                    && covered_tail_samples <= tail.len()
-                    && !slice_has_speech(
-                        &tail[covered_tail_samples..],
-                        cfg.vad.speech_rms_threshold,
-                    )
-            }
-            _ => true,
+        let (tail_samples, tail_already_covered) = {
+            let mut buf = rolling_audio.lock();
+            let uncovered = buf.uncovered_tail();
+            let has_text = streaming.lock().has_any_text();
+            let covered = has_text
+                && uncovered.len() <= 8_000
+                && !slice_has_speech(uncovered, cfg.vad.speech_rms_threshold);
+            (buf.take_all(), covered)
         };
 
-        if tail_already_covered {
-            if !live_provisional.trim().is_empty() {
-                all_segments.push(live_provisional);
-            }
-        } else if let Some(SegmentEvent::Final(tail)) = flushed_tail {
-            fallback_samples = tail.len();
+        let final_transcript = if tail_already_covered {
+            streaming.lock().finalize(None)
+        } else if tail_samples.len() >= 1_280 && (voiced_frames > 0 || peak_level >= 0.1) {
+            fallback_samples = tail_samples.len();
             let opts = TranscribeOptions {
                 language: cfg.asr.language.clone(),
                 output_mode: cfg.asr.output_mode.clone(),
                 is_provisional: false,
             };
-            match asr.transcribe_samples(&tail, &opts).await {
+            match asr.transcribe_samples(&tail_samples, &opts).await {
                 Ok(res) if !res.text.trim().is_empty() => {
-                    all_segments.push(res.text);
+                    streaming.lock().finalize(Some(&res.text))
                 }
-                Ok(_) => {
-                    if !live_provisional.trim().is_empty() {
-                        all_segments.push(live_provisional);
-                    }
-                }
+                Ok(_) => streaming.lock().finalize(None),
                 Err(err) => {
                     warn!("Tail utterance transcription error: {err}");
                     if asr_error.is_none() {
                         asr_error = Some(err.to_string());
                     }
-                    if !live_provisional.trim().is_empty() {
-                        all_segments.push(live_provisional);
-                    }
+                    streaming.lock().finalize(None)
                 }
             }
-        }
-
-        let final_transcript = join_transcript_segments(&all_segments);
+        } else {
+            streaming.lock().finalize(None)
+        };
 
         info!(
             seq,
@@ -1648,6 +1567,14 @@ impl AppOrchestrator {
         let snapshot = self.current_setup_state();
         let _ = self.app.emit(SETUP_EVENT_NAME, snapshot);
     }
+}
+
+fn slice_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
+    (sum_sq / samples.len() as f32).sqrt()
 }
 
 fn slice_has_speech(samples: &[f32], rms_threshold: f32) -> bool {

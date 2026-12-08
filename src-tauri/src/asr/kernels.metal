@@ -1404,7 +1404,8 @@ kernel void dec_self_attn_one(device const half *qkv [[buffer(0)]],
     if (tid < uint(HD)) out[h * HD + tid] = half(o);
 }
 
-// Decoder cross-attention: fused Q RMSNorm + Flash-Decoding over encoder K/V.
+// Decoder cross-attention: fused Q RMSNorm + Flash-Decoding over encoder K/V + lightweight
+// peak audio frame alignment tracking (zero extra global reads!).
 // Grid (8 heads, M rows) x 512 threads (16 simdgroups).
 kernel void dec_cross_attn(device const half *qin [[buffer(0)]],
                            device const float *qw [[buffer(1)]],
@@ -1413,6 +1414,8 @@ kernel void dec_cross_attn(device const half *qin [[buffer(0)]],
                            device const DecState *st [[buffer(4)]],
                            constant int &S [[buffer(5)]],
                            constant float &eps [[buffer(6)]],
+                           device float2 *align_out [[buffer(7)]], // [MAX_DECODE_STEPS][num_layers][8] -> (peak_frame, peak_weight)
+                           constant int4 &align_info [[buffer(8)]], // (layer_idx, num_layers, pos0_or_neg1, 0)
                            uint2 tg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]],
@@ -1423,6 +1426,7 @@ kernel void dec_cross_attn(device const half *qin [[buffer(0)]],
     constexpr int NSG = 16;
     threadgroup float q[HD];
     threadgroup float red[NSG * (HD + 2)];
+    threadgroup int rbj[NSG];
 
     const int h = int(tg.x);
     const int row = int(tg.y);
@@ -1444,8 +1448,84 @@ kernel void dec_cross_attn(device const half *qin [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float o = attend_dec<NSG>(q, kv + h * HD, kv + 1024 + h * HD, 2048, S, tid, lane, sg, red);
-    if (tid < uint(HD)) out[row * 1024 + h * HD + tid] = half(o);
+    device const half *K = kv + h * HD;
+    device const half *V = kv + 1024 + h * HD;
+    const float4 qv = *(threadgroup const float4 *)(q + lane * 4);
+    float m = -1e30f;
+    int best_j = 0;
+    float l = 0.0f;
+    float4 o = float4(0.0f);
+
+    for (int j0 = int(sg) * 4; j0 < S; j0 += NSG * 4) {
+        float s[4];
+        half4 v[4];
+        _Pragma("unroll")
+        for (int u = 0; u < 4; ++u) {
+            const int j = min(j0 + u, S - 1);
+            s[u] = dot(float4(*(device const half4 *)(K + size_t(j) * 2048 + lane * 4)), qv);
+            v[u] = *(device const half4 *)(V + size_t(j) * 2048 + lane * 4);
+        }
+        _Pragma("unroll")
+        for (int u = 0; u < 4; ++u) {
+            s[u] = (j0 + u < S) ? simd_sum(s[u]) : -1e30f;
+        }
+        float mn = m;
+        _Pragma("unroll")
+        for (int u = 0; u < 4; ++u) {
+            if (s[u] > mn) {
+                mn = s[u];
+                best_j = j0 + u;
+            }
+        }
+        const float corr = fast::exp2(m - mn);
+        l *= corr;
+        o *= corr;
+        _Pragma("unroll")
+        for (int u = 0; u < 4; ++u) {
+            const float pk = (j0 + u < S) ? fast::exp2(s[u] - mn) : 0.0f;
+            l += pk;
+            o += pk * float4(v[u]);
+        }
+        m = mn;
+    }
+
+    threadgroup float *rm = red + NSG * 128;
+    threadgroup float *rl = rm + NSG;
+    *(threadgroup float4 *)(red + sg * 128 + lane * 4) = o;
+    if (lane == 0) {
+        rm[sg] = m;
+        rl[sg] = l;
+        rbj[sg] = best_j;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= 128u) return;
+
+    float M = -1e30f;
+    int g_best = 0;
+    _Pragma("unroll")
+    for (int g = 0; g < NSG; ++g) {
+        if (rm[g] > M) {
+            M = rm[g];
+            g_best = g;
+        }
+    }
+    float acc = 0.0f;
+    float L = 0.0f;
+    _Pragma("unroll")
+    for (int g = 0; g < NSG; ++g) {
+        const float w = fast::exp2(rm[g] - M);
+        acc = fma(w, red[g * 128 + tid], acc);
+        L = fma(w, rl[g], L);
+    }
+    out[row * 1024 + h * HD + tid] = half((L > 0.0f) ? (acc / L) : 0.0f);
+
+    if (tid == 0) {
+        const int tok_pos = (align_info.z >= 0) ? (align_info.z + row) : st->pos;
+        if (tok_pos >= 0 && tok_pos < st->maxLen) {
+            const int idx = (tok_pos * align_info.y + align_info.x) * 8 + h;
+            align_out[idx] = float2(float(rbj[g_best]), (L > 0.0f) ? (1.0f / L) : 0.0f);
+        }
+    }
 }
 
 // Embed M tokens starting at pos0 into FP32 x[0..M, 1024] AND fuse Layer-0 self_norm into FP16 xdn[0..M, 1024].
