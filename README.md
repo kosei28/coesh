@@ -78,6 +78,14 @@ pnpm tauri:dev
 
 設定ファイルは `~/Library/Application Support/coesh/config.json` に保存され、メニューバーまたは設定ウィンドウからいつでも編集できます。
 
+### ビルド・署名・インストール（`/Applications/coesh.app`）
+
+```bash
+pnpm install:app
+```
+
+ローカルの自己署名コード署名証明書（デフォルト: `coesh Dev`、未作成なら初回にログインキーチェーンへ自動作成）を使ってリリースビルド・署名・`/Applications/coesh.app` へのインストールをまとめて行います。固定証明書で署名されるため、再インストールしても macOS のアクセシビリティ・入力監視・マイク権限がリセットされません。
+
 ### 検証・テストコマンド
 
 ```bash

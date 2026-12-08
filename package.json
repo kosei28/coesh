@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "install:app": "./scripts/install-macos.sh"
   },
   "dependencies": {
     "@solidjs/web": "^2.0.5",
