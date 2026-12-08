@@ -21,6 +21,7 @@ import {
   downloadModel,
   fetchConfig,
   fetchDefaultConfig,
+  fetchLaunchAtLogin,
   fetchSetupState,
   fetchSystemStatus,
   notifySettingsWindowReady,
@@ -28,6 +29,7 @@ import {
   openMacosPermissionSettings,
   openModelsDir,
   saveConfig,
+  setLaunchAtLogin,
   startModelDownload,
   startShortcutCapture,
   subscribeSettingsTab,
@@ -40,6 +42,7 @@ import {
   type AsrConfig,
   type ExternalModelConfig,
   type ExternalModelKind,
+  type LaunchAtLoginStatus,
   type LlmConfig,
   type LlmModelBinding,
   type ModelCatalogItem,
@@ -155,6 +158,9 @@ export function useSettingsController() {
     input_monitoring: true,
     microphone: true,
   });
+  const [launchAtLogin, setLaunchAtLoginState] =
+    createSignal<LaunchAtLoginStatus>("disabled");
+  const [launchAtLoginBusy, setLaunchAtLoginBusy] = createSignal(false);
   const [saveFeedback, setSaveFeedback] = createSignal<string | null>(null);
   const [errorBanner, setErrorBanner] = createSignal<string | null>(null);
   const [editPromptDraft, setEditPromptDraft] = createSignal("");
@@ -316,18 +322,20 @@ export function useSettingsController() {
       fetchConfig(),
       fetchSetupState(),
       fetchSystemStatus(),
+      fetchLaunchAtLogin(),
       waitWindowLoaded,
       document.fonts?.ready ?? Promise.resolve(),
       setupSubPromise,
       tabSubPromise,
       shortcutSubPromise,
     ])
-      .then(([cfg, st, sys]) => {
+      .then(([cfg, st, sys, loginStatus]) => {
         if (!active) return;
         setConfig(cfg);
         syncPromptDraftsFromConfig(cfg);
         applySetupState(st);
         setPermissions(sys.permissions);
+        setLaunchAtLoginState(loginStatus);
 
         if (!userPickedTab) {
           if (st.needsDownload) {
@@ -348,11 +356,16 @@ export function useSettingsController() {
 
     const handleWindowFocus = () => {
       if (!active) return;
-      void Promise.all([fetchSetupState(), checkMacosPermissions()])
-        .then(([st, perms]) => {
+      void Promise.all([
+        fetchSetupState(),
+        checkMacosPermissions(),
+        fetchLaunchAtLogin(),
+      ])
+        .then(([st, perms, loginStatus]) => {
           if (!active) return;
           applySetupState(st);
           setPermissions(perms);
+          setLaunchAtLoginState(loginStatus);
         })
         .catch(() => {});
     };
@@ -746,6 +759,33 @@ export function useSettingsController() {
     }
   };
 
+  const handleToggleLaunchAtLogin = async (enabled: boolean) => {
+    setErrorBanner(null);
+    setLaunchAtLoginBusy(true);
+    try {
+      const next = await setLaunchAtLogin(enabled);
+      setLaunchAtLoginState(next);
+      if (next === "requires_approval") {
+        flashSaved("システム設定の「ログイン項目」で許可してください");
+      } else {
+        flashSaved(
+          next === "enabled"
+            ? "自動起動を有効にしました"
+            : "自動起動を無効にしました",
+        );
+      }
+    } catch (err) {
+      setErrorBanner(`自動起動の設定に失敗しました: ${String(err)}`);
+      try {
+        setLaunchAtLoginState(await fetchLaunchAtLogin());
+      } catch {
+        // Ignore secondary refresh error.
+      }
+    } finally {
+      setLaunchAtLoginBusy(false);
+    }
+  };
+
   const handleRefreshPermissions = async () => {
     setErrorBanner(null);
     try {
@@ -843,6 +883,8 @@ export function useSettingsController() {
     hasAnyAvailableLlm,
     permissions,
     permissionsMissing,
+    launchAtLogin,
+    launchAtLoginBusy,
     saveFeedback,
     errorBanner,
     editPromptDraft,
@@ -867,6 +909,7 @@ export function useSettingsController() {
     handleDownloadModel,
     handleCancelDownload,
     handleDeleteModel,
+    handleToggleLaunchAtLogin,
     handleRefreshPermissions,
     handleOpenPermissionSettings,
     handleOpenConfigFile,

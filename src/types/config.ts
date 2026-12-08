@@ -125,4 +125,6 @@ export interface SystemStatus {
   configPath: string;
 }
 
+export type LaunchAtLoginStatus = "disabled" | "enabled" | "requires_approval";
+
 export type SettingsTabId = "general" | "llm" | "models" | "permissions";

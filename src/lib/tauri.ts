@@ -4,6 +4,7 @@ import {
   type AppConfig,
   type CapturedShortcutPayload,
   type HudState,
+  type LaunchAtLoginStatus,
   type PermissionSection,
   type PermissionStatus,
   type SettingsTabId,
@@ -182,4 +183,21 @@ export async function subscribeShortcutCaptured(
     SHORTCUT_CAPTURED_EVENT_NAME,
     (event) => handler(event.payload),
   );
+}
+
+let mockLaunchAtLoginState: LaunchAtLoginStatus = "disabled";
+
+export async function fetchLaunchAtLogin(): Promise<LaunchAtLoginStatus> {
+  if (!isTauriRuntime()) return mockLaunchAtLoginState;
+  return invoke<LaunchAtLoginStatus>("get_launch_at_login");
+}
+
+export async function setLaunchAtLogin(
+  enabled: boolean,
+): Promise<LaunchAtLoginStatus> {
+  if (!isTauriRuntime()) {
+    mockLaunchAtLoginState = enabled ? "enabled" : "disabled";
+    return mockLaunchAtLoginState;
+  }
+  return invoke<LaunchAtLoginStatus>("set_launch_at_login", { enabled });
 }

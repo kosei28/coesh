@@ -10,6 +10,10 @@ pub mod orchestrator;
 pub mod tray;
 
 use crate::config::{config_path, load_or_create_config, ActiveShortcuts, AppConfig};
+use crate::macos::autostart::{
+    get_launch_at_login_status, set_launch_at_login as set_macos_launch_at_login,
+    LaunchAtLoginStatus,
+};
 use crate::macos::hotkey::{spawn_hotkey_listener, HotkeyEvent};
 use crate::macos::overlay::{configure_non_activating_overlay, set_overlay_card_rect};
 use crate::macos::permissions::{
@@ -133,6 +137,16 @@ fn check_macos_permissions() -> PermissionStatus {
 #[tauri::command]
 fn open_macos_permission_settings(section: String) -> Result<(), String> {
     open_permission_settings(&section)
+}
+
+#[tauri::command]
+fn get_launch_at_login() -> LaunchAtLoginStatus {
+    get_launch_at_login_status()
+}
+
+#[tauri::command]
+fn set_launch_at_login(enabled: bool) -> Result<LaunchAtLoginStatus, String> {
+    set_macos_launch_at_login(enabled)
 }
 
 #[tauri::command]
@@ -290,6 +304,8 @@ pub fn run() {
             get_system_status,
             check_macos_permissions,
             open_macos_permission_settings,
+            get_launch_at_login,
+            set_launch_at_login,
             open_config_file,
             open_models_dir,
         ])

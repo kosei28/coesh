@@ -42,6 +42,25 @@ export function GeneralTab(props: { ctrl: SettingsController }) {
 
           <SectionGroup title="起動">
             <SettingRow
+              title="ログイン時に自動起動"
+              description={
+                props.ctrl.launchAtLogin() === "requires_approval"
+                  ? "システム設定の「ログイン項目」で許可が必要です"
+                  : "macOS にログインしたとき自動で起動します"
+              }
+              right={
+                <ToggleSwitch
+                  label="ログイン時に自動起動"
+                  checked={props.ctrl.launchAtLogin() !== "disabled"}
+                  disabled={props.ctrl.launchAtLoginBusy()}
+                  onChange={(checked) =>
+                    void props.ctrl.handleToggleLaunchAtLogin(checked)
+                  }
+                />
+              }
+            />
+            <RowDivider />
+            <SettingRow
               title="起動時に設定を開く"
               description="オフにするとメニューバーのみで起動します"
               right={
