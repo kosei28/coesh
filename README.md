@@ -1,4 +1,4 @@
-# Koe
+# coesh
 
 Apple Silicon macOS 向けのプッシュトゥトーク音声入力 & AI テキスト編集アプリ（**純 Rust + Apple Metal 4.0 ランタイム完全組み込み**・メニューバー常駐・フローティング HUD）。
 
@@ -9,7 +9,7 @@ Apple Silicon macOS 向けのプッシュトゥトーク音声入力 & AI テキ
 - **純 Rust + Apple Metal 4.0 ネイティブ推論（完全組み込み）**
   - **ASR**: Apple Silicon 向け自作 Metal 4.0 コンピュートカーネルにより、公式 **Cohere Transcribe 2 Nano (`450M`, 推奨)** および **Cohere Transcribe 2 (`2B`, 高精度)** の `safetensors` を初回ロード時に GPU 上で INT8 / Q4 ゼロコピー `mmap` キャッシュへ自動変換して実行します。
   - **LLM**: Apple Silicon 向け自作 Metal 4.0 推論エンジンにより、Google 公式 **Gemma 4 E4B QAT (`gemma-4-E4B_q4_0-it.gguf`)** をゼロコピー `mmap` で実行します。発話中の投機的 KV プリフィル（Longest Common Prefix 再利用）と、ロスレス Prompt Lookup デコーディングを備えています。
-  - モデルのダウンロードはレジューム対応（`.part` ファイル保持）で `~/Library/Application Support/com.koe.app/models/` に保存されます。
+  - モデルのダウンロードはレジューム対応（`.part` ファイル保持）で `~/Library/Application Support/coesh/models/` に保存されます。
 - **プッシュトゥトーク音声入力 & Speech Horizon ストリーミング確定**
   - macOS `CGEventTap` により、ホットキー（デフォルト: `Right ⌥ Option`）を押している間だけ録音・リアルタイム認識し、離すと確定テキストをアクティブな入力欄へ自動入力します。
   - デコーダのクロスアテンションから抽出したトークン単位タイムスタンプと LocalAgreement-2 により、環境雑音に左右されず自然な文・節の切れ目や発話終了で確定します。
@@ -76,7 +76,7 @@ pnpm tauri:dev
 1. **モデルタブ**から組み込みモデル（Cohere Transcribe 2 Nano / Gemma 4 E4B）をダウンロード
 2. macOS の **システム設定 → プライバシーとセキュリティ** で「アクセシビリティ」「入力監視」「マイク」を許可
 
-設定ファイルは `~/Library/Application Support/com.koe.app/config.json` に保存され、メニューバーまたは設定ウィンドウからいつでも編集できます。
+設定ファイルは `~/Library/Application Support/coesh/config.json` に保存され、メニューバーまたは設定ウィンドウからいつでも編集できます。
 
 ### 検証・テストコマンド
 

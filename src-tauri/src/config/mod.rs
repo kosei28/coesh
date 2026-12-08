@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use tracing::{info, warn};
 
-/// Top-level persisted application configuration (`~/Library/Application Support/com.koe.app/config.json`).
+/// Top-level persisted application configuration (`~/Library/Application Support/coesh/config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -179,12 +179,12 @@ impl Default for InputConfig {
 
 pub fn config_path() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("com.koe.app").join("config.json")
+    base.join("coesh").join("config.json")
 }
 
 pub fn models_base_dir() -> PathBuf {
     let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("com.koe.app").join("models")
+    base.join("coesh").join("models")
 }
 
 pub fn load_or_create_config() -> AppConfig {

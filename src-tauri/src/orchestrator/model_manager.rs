@@ -79,7 +79,7 @@ impl AppOrchestrator {
         let id_task = model_id.clone();
         tauri::async_runtime::spawn(async move {
             let client_res = reqwest::Client::builder()
-                .user_agent("Koe/0.1 (macOS)")
+                .user_agent("coesh/0.1 (macOS)")
                 .build();
 
             let outcome = match client_res {

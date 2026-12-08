@@ -1,11 +1,11 @@
 [package]
-name = "koe"
+name = "coesh"
 version = "0.1.0"
 description = "macOS push-to-talk voice dictation & AI editing app"
 edition = "2024"
 
 [lib]
-name = "koe_lib"
+name = "coesh_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

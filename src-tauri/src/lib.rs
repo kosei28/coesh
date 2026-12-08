@@ -29,7 +29,7 @@ struct AppState {
 
 #[tauri::command]
 fn log_frontend(message: String) {
-    info!(target: "koe_frontend", "{message}");
+    info!(target: "coesh_frontend", "{message}");
 }
 
 #[tauri::command]
@@ -184,11 +184,11 @@ fn resolve_log_path() -> Option<std::path::PathBuf> {
     if cfg!(debug_assertions) {
         return std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
-            .map(|p| p.join("koe.log"));
+            .map(|p| p.join("coesh.log"));
     }
-    let dir = dirs::home_dir()?.join("Library/Logs/com.koe.app");
+    let dir = dirs::home_dir()?.join("Library/Logs/coesh");
     let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join("koe.log"))
+    Some(dir.join("coesh.log"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -267,7 +267,7 @@ pub fn run() {
                 asr_model = %cfg.asr.model,
                 llm_provider = %cfg.llm.provider,
                 llm_model = %cfg.llm.model,
-                "Koe initialized (embedded runtimes)"
+                "coesh initialized (embedded runtimes)"
             );
             Ok(())
         })
@@ -294,7 +294,7 @@ pub fn run() {
             open_models_dir,
         ])
         .build(tauri::generate_context!())
-        .expect("Failed to build Koe Tauri application");
+        .expect("Failed to build coesh Tauri application");
 
     app.run(|_app_handle, _event| {});
 }

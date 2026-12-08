@@ -1,3 +1,3 @@
 fn main() {
-    koe_lib::run();
+    coesh_lib::run();
 }

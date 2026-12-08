@@ -81,7 +81,7 @@ export function SettingsWindow() {
                 color: "fg.primary",
               })}
             >
-              Koe
+              coesh
             </span>
           </div>
 

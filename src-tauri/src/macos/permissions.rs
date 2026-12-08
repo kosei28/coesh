@@ -91,7 +91,7 @@ mod imp {
     }
 
     /// Trigger the native macOS microphone permission dialog only when status is
-    /// `NotDetermined (0)`, registering Koe in Privacy & Security → Microphone.
+    /// `NotDetermined (0)`, registering coesh in Privacy & Security → Microphone.
     pub fn request_microphone_if_not_determined() {
         if microphone_auth_status() != 0 {
             return;
@@ -126,7 +126,7 @@ pub fn check_permissions() -> PermissionStatus {
     }
 }
 
-/// Request only missing macOS permissions so Koe is automatically registered in
+/// Request only missing macOS permissions so coesh is automatically registered in
 /// System Settings → Privacy & Security lists on startup without opening System Settings windows.
 pub fn request_permissions() -> PermissionStatus {
     #[cfg(target_os = "macos")]

@@ -1,7 +1,7 @@
 //! Direct safetensors -> packed/quantized Metal binary builder and zero-copy mmap cache.
 //!
 //! Converts official `CohereAsrV2` safetensors (Nano 450M or 2B) once on first load into a
-//! 16 KiB page-aligned binary cache (`koe-metal-v1.bin` + `koe-metal-v1.json`) with exact folds:
+//! 16 KiB page-aligned binary cache (`coesh-metal-v1.bin` + `coesh-metal-v1.json`) with exact folds:
 //! - Eval-mode BatchNorm1d folded into 1D depthwise conv weights and biases (F32).
 //! - Gate + Up concatenated for fused SwiGLU; Q + K + V concatenated.
 //! - Subsampler output linear columns reordered `[C, F] -> [F, C]` for zero-transpose flow.
@@ -25,8 +25,8 @@ use std::time::{Instant, UNIX_EPOCH};
 use tracing::info;
 
 pub(crate) const CACHE_FORMAT_VERSION: u32 = 1;
-const CACHE_BIN_FILE: &str = "koe-metal-v1.bin";
-const CACHE_IDX_FILE: &str = "koe-metal-v1.json";
+const CACHE_BIN_FILE: &str = "coesh-metal-v1.bin";
+const CACHE_IDX_FILE: &str = "coesh-metal-v1.json";
 pub(crate) const TENSOR_ALIGN: usize = 256;
 pub(crate) const PAGE_ALIGN: usize = 16_384; // Apple Silicon 16 KiB VM page size
 
@@ -797,7 +797,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "koe_weight_pack_{name}_{}",
+            "coesh_weight_pack_{name}_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

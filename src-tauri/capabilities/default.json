@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the Koe overlay HUD and Settings window",
+  "description": "Default capability for the coesh overlay HUD and Settings window",
   "windows": ["overlay", "settings"],
   "permissions": [
     "core:default",

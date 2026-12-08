@@ -453,6 +453,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "coesh"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "block2",
+ "cpal",
+ "dirs",
+ "futures-util",
+ "half",
+ "hound",
+ "memmap2",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-metal",
+ "parking_lot 0.13.0",
+ "reqwest",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tokenizers",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2134,36 +2164,6 @@ checksum = "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"
 dependencies = [
  "bitflags",
  "serde",
-]
-
-[[package]]
-name = "koe"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "block2",
- "cpal",
- "dirs",
- "futures-util",
- "half",
- "hound",
- "memmap2",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "objc2-metal",
- "parking_lot 0.13.0",
- "reqwest",
- "safetensors",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tokenizers",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

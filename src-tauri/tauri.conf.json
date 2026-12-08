@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Koe",
+  "productName": "coesh",
   "version": "0.1.0",
-  "identifier": "com.koe.app",
+  "identifier": "com.coesh.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -15,7 +15,7 @@
     "windows": [
       {
         "label": "overlay",
-        "title": "Koe",
+        "title": "coesh",
         "width": 584,
         "height": 440,
         "resizable": false,
@@ -31,7 +31,7 @@
       },
       {
         "label": "settings",
-        "title": "Koe — 設定",
+        "title": "coesh — 設定",
         "url": "index.html?view=settings",
         "width": 700,
         "height": 560,

@@ -350,7 +350,7 @@ mod imp {
 
         // 2. Intercept keyboard input while the floating HUD is active (`mode != INTERCEPT_NONE`)
         // so configured confirm / cancel shortcuts and all stray non-shortcut keys are captured by
-        // Koe without reaching the foreground app or disturbing focus/selection.
+        // coesh without reaching the foreground app or disturbing focus/selection.
         let mode = ctx.intercept_mode.load(Ordering::Acquire);
         if mode != INTERCEPT_NONE && !is_ptt_key {
             // Check modifier-only confirm/cancel bindings on FLAGS_CHANGED key-down
@@ -419,7 +419,7 @@ mod imp {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
         std::thread::Builder::new()
-            .name("koe-hotkey-tap".to_string())
+            .name("coesh-hotkey-tap".to_string())
             .spawn(move || {
                 let ctx = Box::new(TapContext {
                     shortcuts,

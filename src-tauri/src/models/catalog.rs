@@ -1,7 +1,7 @@
 use crate::config::{AsrConfig, LlmConfig};
 use serde::Serialize;
 
-pub const SETUP_EVENT_NAME: &str = "koe:setup-state";
+pub const SETUP_EVENT_NAME: &str = "coesh:setup-state";
 
 pub const OFFICIAL_COHERE_NANO_REPO: &str = "CohereLabs/cohere-transcribe-2.0-nano";
 pub const OFFICIAL_COHERE_FULL_REPO: &str = "CohereLabs/cohere-transcribe-2.0";

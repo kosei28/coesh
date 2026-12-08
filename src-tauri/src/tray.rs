@@ -14,13 +14,13 @@ pub fn setup_tray(app: &App, orch: Arc<AppOrchestrator>) -> tauri::Result<()> {
         Some("CmdOrCtrl+,"),
     )?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Koe を終了", true, Some("CmdOrCtrl+Q"))?;
+    let quit_item = MenuItem::with_id(app, "quit", "coesh を終了", true, Some("CmdOrCtrl+Q"))?;
 
     let menu = Menu::with_items(app, &[&settings_item, &sep, &quit_item])?;
 
     let orch_menu = Arc::clone(&orch);
-    let mut builder = TrayIconBuilder::with_id("koe-tray")
-        .tooltip("Koe")
+    let mut builder = TrayIconBuilder::with_id("coesh-tray")
+        .tooltip("coesh")
         .menu(&menu)
         .on_menu_event(move |app_handle, event| match event.id.as_ref() {
             "open_settings" => {

@@ -29,7 +29,7 @@ export function PermissionsTab(props: { ctrl: SettingsController }) {
 
       <SectionGroup
         title="macOS プライバシー設定"
-        caption="システム設定で権限をオンにした直後は、macOS の仕様により Koe の再起動が必要になる場合があります。"
+        caption="システム設定で権限をオンにした直後は、macOS の仕様により coesh の再起動が必要になる場合があります。"
       >
         <For each={PERMISSION_ROWS}>
           {(row, index) => (

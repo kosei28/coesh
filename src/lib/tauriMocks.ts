@@ -82,7 +82,7 @@ export function mockSetupState(): SetupState {
         canDelete: false,
       },
     ],
-    modelsDir: "~/Library/Application Support/com.koe.app/models",
+    modelsDir: "~/Library/Application Support/coesh/models",
   };
 }
 
@@ -151,6 +151,6 @@ export function mockSystemStatus(): SystemStatus {
       model: "gemma-4-E4B-it",
       detail: "Loaded in Metal 4 GPU memory",
     },
-    configPath: "~/Library/Application Support/com.koe.app/config.json",
+    configPath: "~/Library/Application Support/coesh/config.json",
   };
 }

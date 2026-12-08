@@ -18,10 +18,10 @@ import {
   mockSystemStatus,
 } from "./tauriMocks.ts";
 
-const HUD_EVENT_NAME = "koe:hud-state";
-const SETUP_EVENT_NAME = "koe:setup-state";
-const SETTINGS_TAB_EVENT_NAME = "koe:settings-tab";
-const SHORTCUT_CAPTURED_EVENT_NAME = "koe:shortcut-captured";
+const HUD_EVENT_NAME = "coesh:hud-state";
+const SETUP_EVENT_NAME = "coesh:setup-state";
+const SETTINGS_TAB_EVENT_NAME = "coesh:settings-tab";
+const SHORTCUT_CAPTURED_EVENT_NAME = "coesh:shortcut-captured";
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;

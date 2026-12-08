@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Koe uses your microphone while you hold the push-to-talk shortcut to transcribe speech locally.</string>
+  <string>coesh uses your microphone while you hold the push-to-talk shortcut to transcribe speech locally.</string>
   <key>LSUIElement</key>
   <true/>
 </dict>

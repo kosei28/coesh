@@ -286,7 +286,7 @@ pub fn set_overlay_card_rect(
 }
 
 /// Show the overlay window positioned at bottom-center of the active screen WITHOUT
-/// activating Koe or stealing focus from the foreground application.
+/// activating coesh or stealing focus from the foreground application.
 pub fn show_overlay_without_focus(window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     {

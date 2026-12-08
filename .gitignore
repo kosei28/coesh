@@ -6,15 +6,10 @@ target/
 src-tauri/target/
 src-tauri/gen/
 
-# Python ASR worker environment
-asr-worker/.venv/
-asr-worker/__pycache__/
-*.pyc
-
 # macOS & editor artifacts
 .DS_Store
 *.swp
 *.swo
 .vscode/
 .idea/
-koe.log
+coesh.log

@@ -240,7 +240,7 @@ mod tests {
 
     fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "koe_test_{tag}_{}_{}",
+            "coesh_test_{tag}_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -5,9 +5,9 @@ use crate::macos::permissions::PermissionStatus;
 use crate::macos::selection::SurroundingContext;
 use serde::Serialize;
 
-pub const HUD_EVENT_NAME: &str = "koe:hud-state";
-pub const SETTINGS_TAB_EVENT_NAME: &str = "koe:settings-tab";
-pub const SHORTCUT_CAPTURED_EVENT_NAME: &str = "koe:shortcut-captured";
+pub const HUD_EVENT_NAME: &str = "coesh:hud-state";
+pub const SETTINGS_TAB_EVENT_NAME: &str = "coesh:settings-tab";
+pub const SHORTCUT_CAPTURED_EVENT_NAME: &str = "coesh:shortcut-captured";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
