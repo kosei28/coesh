@@ -36,6 +36,7 @@ encoding_rs = "0.8"
 llama-cpp-2 = { version = "0.1.161", features = ["metal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDictionary", "NSValue", "NSGeometry"] }
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSPanel", "NSColor", "NSPasteboard", "NSApplication", "NSRunningApplication", "NSScreen", "NSResponder"] }

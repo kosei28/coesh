@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { createSignal, onSettled } from "solid-js";
-import { SetupDialog } from "./components/SetupDialog.tsx";
+import { SettingsWindow } from "./components/SettingsWindow.tsx";
 import { VoiceHud } from "./components/VoiceHud.tsx";
 import {
   fetchInitialHudState,
@@ -59,9 +59,14 @@ function OverlayView() {
 }
 
 export function App() {
-  const isSetupView =
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("view") === "setup";
+  const view =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("view")
+      : null;
 
-  return isSetupView ? <SetupDialog /> : <OverlayView />;
+  return view === "settings" || view === "setup" ? (
+    <SettingsWindow />
+  ) : (
+    <OverlayView />
+  );
 }

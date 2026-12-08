@@ -1,54 +1,145 @@
-use crate::config::ShortcutConfig;
+use crate::config::{ActiveShortcuts, ModifierKey, ShortcutConfig};
 use parking_lot::RwLock;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// Do not intercept Enter or Escape (normal pass-through).
 pub const INTERCEPT_NONE: u8 = 0;
-/// Intercept Escape only (e.g. during AI editing to cancel immediately).
+/// Intercept Escape/cancel only (e.g. during AI editing to cancel immediately).
 pub const INTERCEPT_ESC_ONLY: u8 = 1;
-/// Intercept both Enter (confirm edit) and Escape (cancel edit) during AI edit review.
+/// Intercept both confirm and cancel shortcuts during AI edit review.
 pub const INTERCEPT_REVIEW: u8 = 2;
 /// Capture keyboard input during active voice input (Listening / Polishing):
-/// Escape cancels the session cleanly without reaching the foreground app, and other
+/// Cancel shortcut aborts cleanly without reaching the foreground app, and other
 /// non-shortcut keystrokes are absorbed so background focus is never disturbed.
 pub const INTERCEPT_VOICE_INPUT: u8 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyEvent {
     Pressed,
     Released,
     ConfirmEdit,
     CancelEdit,
+    Captured(ShortcutConfig),
+}
+
+// Modifier generic masks in CGEventFlags
+const MASK_SHIFT: u64 = 0x0002_0000;
+const MASK_CONTROL: u64 = 0x0004_0000;
+const MASK_OPTION: u64 = 0x0008_0000;
+const MASK_COMMAND: u64 = 0x0010_0000;
+
+const KEYCODE_RETURN: u16 = 36;
+const KEYCODE_KP_ENTER: u16 = 76;
+
+/// Check whether `(keycode, flags)` matches a `ShortcutConfig::KeyCombo`.
+fn matches_key_combo(
+    target_key: u16,
+    target_mods: &[ModifierKey],
+    keycode: u16,
+    flags: u64,
+) -> bool {
+    let key_matches =
+        keycode == target_key || (target_key == KEYCODE_RETURN && keycode == KEYCODE_KP_ENTER);
+    if !key_matches {
+        return false;
+    }
+
+    let mut want_cmd = false;
+    let mut want_opt = false;
+    let mut want_ctrl = false;
+    let mut want_shift = false;
+    let mut want_fn = false;
+
+    for m in target_mods {
+        match m {
+            ModifierKey::LeftCommand | ModifierKey::RightCommand => want_cmd = true,
+            ModifierKey::LeftOption | ModifierKey::RightOption => want_opt = true,
+            ModifierKey::LeftControl | ModifierKey::RightControl => want_ctrl = true,
+            ModifierKey::LeftShift | ModifierKey::RightShift => want_shift = true,
+            ModifierKey::Fn => want_fn = true,
+        }
+    }
+
+    let has_cmd = (flags & MASK_COMMAND) != 0;
+    let has_opt = (flags & MASK_OPTION) != 0;
+    let has_ctrl = (flags & MASK_CONTROL) != 0;
+    let has_shift = (flags & MASK_SHIFT) != 0;
+    let has_fn = (flags & ModifierKey::Fn.generic_flag_mask()) != 0;
+
+    has_cmd == want_cmd
+        && has_opt == want_opt
+        && has_ctrl == want_ctrl
+        && has_shift == want_shift
+        && (!want_fn || has_fn)
+}
+
+/// Extract standard combo modifiers (`⌃`, `⌥`, `⇧`, `⌘`) from macOS `CGEventFlags`.
+#[cfg(target_os = "macos")]
+fn extract_combo_modifiers(flags: u64) -> Vec<ModifierKey> {
+    let mut mods = Vec::new();
+    if (flags & MASK_CONTROL) != 0 {
+        if (flags & ModifierKey::RightControl.device_flag_mask()) != 0 {
+            mods.push(ModifierKey::RightControl);
+        } else {
+            mods.push(ModifierKey::LeftControl);
+        }
+    }
+    if (flags & MASK_OPTION) != 0 {
+        if (flags & ModifierKey::RightOption.device_flag_mask()) != 0 {
+            mods.push(ModifierKey::RightOption);
+        } else {
+            mods.push(ModifierKey::LeftOption);
+        }
+    }
+    if (flags & MASK_SHIFT) != 0 {
+        if (flags & ModifierKey::RightShift.device_flag_mask()) != 0 {
+            mods.push(ModifierKey::RightShift);
+        } else {
+            mods.push(ModifierKey::LeftShift);
+        }
+    }
+    if (flags & MASK_COMMAND) != 0 {
+        if (flags & ModifierKey::RightCommand.device_flag_mask()) != 0 {
+            mods.push(ModifierKey::RightCommand);
+        } else {
+            mods.push(ModifierKey::LeftCommand);
+        }
+    }
+    mods
 }
 
 /// Start a global macOS `CGEventTap` listener on a dedicated background thread.
-/// Supports dynamic shortcut updates via `shortcut` without restarting the tap,
-/// and intercepts Return / Escape according to `intercept_mode`.
+/// Supports dynamic shortcut updates via `shortcuts` without restarting the tap,
+/// intercepts confirm/cancel shortcuts according to `intercept_mode`, and supports
+/// interactive shortcut recording via `capture_active`.
 pub fn spawn_hotkey_listener(
-    shortcut: Arc<RwLock<ShortcutConfig>>,
+    shortcuts: Arc<RwLock<ActiveShortcuts>>,
     intercept_mode: Arc<AtomicU8>,
+    capture_active: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<HotkeyEvent>,
 ) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        imp::spawn(shortcut, intercept_mode, tx)
+        imp::spawn(shortcuts, intercept_mode, capture_active, tx)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (shortcut, intercept_mode, tx);
+        let _ = (shortcuts, intercept_mode, capture_active, tx);
         Ok(())
     }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{HotkeyEvent, INTERCEPT_NONE, INTERCEPT_REVIEW};
-    use crate::config::ShortcutConfig;
-    use parking_lot::RwLock;
+    use super::{
+        extract_combo_modifiers, matches_key_combo, HotkeyEvent, INTERCEPT_NONE, INTERCEPT_REVIEW,
+    };
+    use crate::config::{ActiveShortcuts, ModifierKey, ShortcutConfig};
+    use parking_lot::{Mutex, RwLock};
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
     use std::sync::Arc;
     use tokio::sync::mpsc;
     use tracing::{error, info, warn};
@@ -72,15 +163,9 @@ mod imp {
     const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
     const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
-    // Keycodes for Return (36), Numpad Enter (76), Escape (53)
-    const KEYCODE_RETURN: u16 = 36;
-    const KEYCODE_KP_ENTER: u16 = 76;
-    const KEYCODE_ESCAPE: u16 = 53;
-    // Command | Control | Alternate masks (ignore modified Enter/Escape combos)
-    const NON_SHIFT_MOD_MASK: u64 = 0x0010_0000 | 0x0004_0000 | 0x0008_0000;
-
     // CGEventField::kCGKeyboardEventKeycode = 9
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+    const NO_SWALLOW_KEYCODE: u16 = u16::MAX;
 
     type CGEventTapCallBack = unsafe extern "C" fn(
         proxy: CGEventTapProxy,
@@ -112,14 +197,23 @@ mod imp {
         static kCFRunLoopCommonModes: CFStringRef;
     }
 
+    struct CaptureScratch {
+        pending_modifier: Option<ModifierKey>,
+    }
+
     struct TapContext {
-        shortcut: Arc<RwLock<ShortcutConfig>>,
+        shortcuts: Arc<RwLock<ActiveShortcuts>>,
         intercept_mode: Arc<AtomicU8>,
+        capture_active: Arc<AtomicBool>,
+        capture_scratch: Mutex<CaptureScratch>,
         tx: mpsc::UnboundedSender<HotkeyEvent>,
         is_pressed: AtomicBool,
-        swallow_return_up: AtomicBool,
-        swallow_escape_up: AtomicBool,
+        swallow_key_up: AtomicU16,
         tap_port: std::sync::atomic::AtomicPtr<c_void>,
+    }
+
+    fn modifier_is_down(modifier: ModifierKey, flags: u64) -> bool {
+        (flags & modifier.device_flag_mask()) != 0 || (flags & modifier.generic_flag_mask()) != 0
     }
 
     unsafe extern "C" fn tap_callback(
@@ -144,32 +238,77 @@ mod imp {
             return event;
         }
 
-        let shortcut = ctx.shortcut.read().clone();
         let flags = unsafe { CGEventGetFlags(event) };
         let keycode =
             unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
 
-        // Swallow matching KEY_UP for Enter/Escape consumed during AI edit / voice input
+        // Swallow matching KEY_UP for a previously consumed action/capture key.
         if event_type == K_CG_EVENT_KEY_UP {
-            if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER)
-                && ctx.swallow_return_up.swap(false, Ordering::AcqRel)
-            {
-                return std::ptr::null_mut();
-            }
-            if keycode == KEYCODE_ESCAPE && ctx.swallow_escape_up.swap(false, Ordering::AcqRel) {
+            let swallow = ctx.swallow_key_up.load(Ordering::Acquire);
+            if swallow != NO_SWALLOW_KEYCODE && keycode == swallow {
+                ctx.swallow_key_up
+                    .store(NO_SWALLOW_KEYCODE, Ordering::Release);
                 return std::ptr::null_mut();
             }
         }
 
-        // First process push-to-talk shortcut state transitions so the shortcut itself always works.
-        let mut is_shortcut_key = false;
-        match &shortcut {
+        // Interactive shortcut recording mode (Settings window)
+        if ctx.capture_active.load(Ordering::Acquire) {
+            if event_type == K_CG_EVENT_FLAGS_CHANGED {
+                if let Some(modifier) = ModifierKey::from_keycode(keycode) {
+                    let now_down = modifier_is_down(modifier, flags);
+                    let mut scratch = ctx.capture_scratch.lock();
+                    if now_down {
+                        scratch.pending_modifier = Some(modifier);
+                    } else if scratch.pending_modifier == Some(modifier) {
+                        scratch.pending_modifier = None;
+                        if ctx.capture_active.swap(false, Ordering::AcqRel) {
+                            let _ = ctx
+                                .tx
+                                .send(HotkeyEvent::Captured(ShortcutConfig::ModifierOnly {
+                                    modifier,
+                                }));
+                        }
+                    }
+                }
+                return event;
+            }
+            if event_type == K_CG_EVENT_KEY_DOWN {
+                let mut scratch = ctx.capture_scratch.lock();
+                scratch.pending_modifier = None;
+                let modifiers = extract_combo_modifiers(flags);
+                if ctx.capture_active.swap(false, Ordering::AcqRel) {
+                    ctx.swallow_key_up.store(keycode, Ordering::Release);
+                    let _ = ctx
+                        .tx
+                        .send(HotkeyEvent::Captured(ShortcutConfig::KeyCombo {
+                            keycode,
+                            modifiers,
+                        }));
+                }
+                return std::ptr::null_mut();
+            }
+            if event_type == K_CG_EVENT_KEY_UP {
+                return std::ptr::null_mut();
+            }
+            return event;
+        } else {
+            // Ensure stale pending modifier is cleared when capture is cancelled externally.
+            let mut scratch = ctx.capture_scratch.lock();
+            if scratch.pending_modifier.is_some() {
+                scratch.pending_modifier = None;
+            }
+        }
+
+        let shortcuts = ctx.shortcuts.read().clone();
+
+        // 1. Process push-to-talk shortcut state transitions so it always works.
+        let mut is_ptt_key = false;
+        match &shortcuts.push_to_talk {
             ShortcutConfig::ModifierOnly { modifier } => {
                 if event_type == K_CG_EVENT_FLAGS_CHANGED && keycode == modifier.keycode() {
-                    is_shortcut_key = true;
-                    let device_down = (flags & modifier.device_flag_mask()) != 0;
-                    let generic_down = (flags & modifier.generic_flag_mask()) != 0;
-                    let now_down = device_down || generic_down;
+                    is_ptt_key = true;
+                    let now_down = modifier_is_down(*modifier, flags);
                     let was_down = ctx.is_pressed.swap(now_down, Ordering::SeqCst);
 
                     if now_down && !was_down {
@@ -183,58 +322,97 @@ mod imp {
                 keycode: target_key,
                 modifiers,
             } => {
-                let mods_satisfied = modifiers.iter().all(|m| {
-                    (flags & m.device_flag_mask()) != 0 || (flags & m.generic_flag_mask()) != 0
-                });
+                let mods_satisfied = modifiers.iter().all(|m| modifier_is_down(*m, flags));
 
-                if event_type == K_CG_EVENT_KEY_DOWN && keycode == *target_key && mods_satisfied {
-                    is_shortcut_key = true;
+                if event_type == K_CG_EVENT_KEY_DOWN
+                    && matches_key_combo(*target_key, modifiers, keycode, flags)
+                {
                     if !ctx.is_pressed.swap(true, Ordering::SeqCst) {
                         let _ = ctx.tx.send(HotkeyEvent::Pressed);
                     }
+                    // Swallow push-to-talk key combo so typing a key combo doesn't insert characters
+                    return std::ptr::null_mut();
                 } else if (event_type == K_CG_EVENT_KEY_UP && keycode == *target_key)
                     || (event_type == K_CG_EVENT_FLAGS_CHANGED && !mods_satisfied)
                 {
                     if keycode == *target_key {
-                        is_shortcut_key = true;
+                        is_ptt_key = true;
                     }
                     if ctx.is_pressed.swap(false, Ordering::SeqCst) {
                         let _ = ctx.tx.send(HotkeyEvent::Released);
+                        if event_type == K_CG_EVENT_KEY_UP {
+                            return std::ptr::null_mut();
+                        }
                     }
                 }
             }
         }
 
-        // Intercept keyboard input while the floating HUD is active (`mode != INTERCEPT_NONE`)
-        // so Escape, Enter (in Reviewing), and all other non-shortcut keys are captured by Koe
-        // without reaching the foreground app or disturbing focus/selection.
+        // 2. Intercept keyboard input while the floating HUD is active (`mode != INTERCEPT_NONE`)
+        // so configured confirm / cancel shortcuts and all stray non-shortcut keys are captured by
+        // Koe without reaching the foreground app or disturbing focus/selection.
         let mode = ctx.intercept_mode.load(Ordering::Acquire);
-        if mode != INTERCEPT_NONE
-            && !is_shortcut_key
-            && (event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP)
-        {
-            if event_type == K_CG_EVENT_KEY_DOWN && (flags & NON_SHIFT_MOD_MASK) == 0 {
-                if mode == INTERCEPT_REVIEW
-                    && (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER)
-                {
-                    ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
-                    ctx.swallow_return_up.store(true, Ordering::Release);
-                    let _ = ctx.tx.send(HotkeyEvent::ConfirmEdit);
-                } else if keycode == KEYCODE_ESCAPE {
-                    ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
-                    ctx.swallow_escape_up.store(true, Ordering::Release);
-                    let _ = ctx.tx.send(HotkeyEvent::CancelEdit);
+        if mode != INTERCEPT_NONE && !is_ptt_key {
+            // Check modifier-only confirm/cancel bindings on FLAGS_CHANGED key-down
+            if event_type == K_CG_EVENT_FLAGS_CHANGED {
+                if mode == INTERCEPT_REVIEW {
+                    if let ShortcutConfig::ModifierOnly { modifier } = shortcuts.confirm {
+                        if keycode == modifier.keycode() && modifier_is_down(modifier, flags) {
+                            ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
+                            let _ = ctx.tx.send(HotkeyEvent::ConfirmEdit);
+                            return event;
+                        }
+                    }
                 }
+                if let ShortcutConfig::ModifierOnly { modifier } = shortcuts.cancel {
+                    if keycode == modifier.keycode() && modifier_is_down(modifier, flags) {
+                        ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
+                        let _ = ctx.tx.send(HotkeyEvent::CancelEdit);
+                        return event;
+                    }
+                }
+                return event;
             }
-            return std::ptr::null_mut();
+
+            if event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP {
+                if event_type == K_CG_EVENT_KEY_DOWN {
+                    let matched_confirm = mode == INTERCEPT_REVIEW
+                        && matches!(
+                            &shortcuts.confirm,
+                            ShortcutConfig::KeyCombo {
+                                keycode: tk,
+                                modifiers: tm,
+                            } if matches_key_combo(*tk, tm, keycode, flags)
+                        );
+                    let matched_cancel = matches!(
+                        &shortcuts.cancel,
+                        ShortcutConfig::KeyCombo {
+                            keycode: tk,
+                            modifiers: tm,
+                        } if matches_key_combo(*tk, tm, keycode, flags)
+                    );
+
+                    if matched_confirm {
+                        ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
+                        ctx.swallow_key_up.store(keycode, Ordering::Release);
+                        let _ = ctx.tx.send(HotkeyEvent::ConfirmEdit);
+                    } else if matched_cancel {
+                        ctx.intercept_mode.store(INTERCEPT_NONE, Ordering::SeqCst);
+                        ctx.swallow_key_up.store(keycode, Ordering::Release);
+                        let _ = ctx.tx.send(HotkeyEvent::CancelEdit);
+                    }
+                }
+                return std::ptr::null_mut();
+            }
         }
 
         event
     }
 
     pub fn spawn(
-        shortcut: Arc<RwLock<ShortcutConfig>>,
+        shortcuts: Arc<RwLock<ActiveShortcuts>>,
         intercept_mode: Arc<AtomicU8>,
+        capture_active: Arc<AtomicBool>,
         tx: mpsc::UnboundedSender<HotkeyEvent>,
     ) -> anyhow::Result<()> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -243,12 +421,15 @@ mod imp {
             .name("koe-hotkey-tap".to_string())
             .spawn(move || {
                 let ctx = Box::new(TapContext {
-                    shortcut,
+                    shortcuts,
                     intercept_mode,
+                    capture_active,
+                    capture_scratch: Mutex::new(CaptureScratch {
+                        pending_modifier: None,
+                    }),
                     tx,
                     is_pressed: AtomicBool::new(false),
-                    swallow_return_up: AtomicBool::new(false),
-                    swallow_escape_up: AtomicBool::new(false),
+                    swallow_key_up: AtomicU16::new(NO_SWALLOW_KEYCODE),
                     tap_port: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
                 });
                 let ctx_ptr = Box::into_raw(ctx) as *mut c_void;
@@ -313,5 +494,33 @@ mod imp {
             Ok(Err(msg)) => anyhow::bail!(msg),
             Err(err) => anyhow::bail!("Hotkey thread terminated unexpectedly: {err}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_combo_matching_respects_modifiers_and_numpad_enter() {
+        // Plain Return matches both Return (36) and Keypad Enter (76) without modifiers
+        assert!(matches_key_combo(36, &[], 36, 0));
+        assert!(matches_key_combo(36, &[], 76, 0));
+        // Plain Return does NOT match Cmd+Return
+        assert!(!matches_key_combo(36, &[], 36, MASK_COMMAND));
+        // Cmd+Return matches Cmd+Return and does NOT match plain Return or Cmd+Opt+Return
+        assert!(matches_key_combo(
+            36,
+            &[ModifierKey::LeftCommand],
+            36,
+            MASK_COMMAND
+        ));
+        assert!(!matches_key_combo(36, &[ModifierKey::LeftCommand], 36, 0));
+        assert!(!matches_key_combo(
+            36,
+            &[ModifierKey::LeftCommand],
+            36,
+            MASK_COMMAND | MASK_OPTION
+        ));
     }
 }

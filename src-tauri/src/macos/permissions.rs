@@ -4,10 +4,15 @@ use serde::Serialize;
 pub struct PermissionStatus {
     pub accessibility: bool,
     pub input_monitoring: bool,
+    pub microphone: bool,
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, Bool};
+    use objc2_foundation::NSString;
     use std::ffi::c_void;
 
     type CFStringRef = *const c_void;
@@ -64,6 +69,35 @@ mod imp {
     pub fn request_input_monitoring() -> bool {
         unsafe { CGRequestListenEventAccess() }
     }
+
+    fn microphone_auth_status() -> isize {
+        let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
+            return 0;
+        };
+        let media_type = NSString::from_str("soun"); // AVMediaTypeAudio
+        unsafe { msg_send![cls, authorizationStatusForMediaType: &*media_type] }
+    }
+
+    /// `AVAuthorizationStatusAuthorized` == 3.
+    pub fn is_microphone_authorized() -> bool {
+        microphone_auth_status() == 3
+    }
+
+    /// Trigger the native macOS microphone permission dialog only when status is
+    /// `NotDetermined (0)`, registering Koe in Privacy & Security → Microphone.
+    pub fn request_microphone_if_not_determined() {
+        if microphone_auth_status() != 0 {
+            return;
+        }
+        let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
+            return;
+        };
+        let media_type = NSString::from_str("soun");
+        let handler = RcBlock::new(|_granted: Bool| {});
+        let _: () = unsafe {
+            msg_send![cls, requestAccessForMediaType: &*media_type, completionHandler: &*handler]
+        };
+    }
 }
 
 pub fn check_permissions() -> PermissionStatus {
@@ -72,6 +106,7 @@ pub fn check_permissions() -> PermissionStatus {
         PermissionStatus {
             accessibility: imp::is_accessibility_trusted(),
             input_monitoring: imp::is_input_monitoring_granted(),
+            microphone: imp::is_microphone_authorized(),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -79,22 +114,32 @@ pub fn check_permissions() -> PermissionStatus {
         PermissionStatus {
             accessibility: true,
             input_monitoring: true,
+            microphone: true,
         }
     }
 }
 
+/// Request only missing macOS permissions so Koe is automatically registered in
+/// System Settings → Privacy & Security lists on startup without opening System Settings windows.
 pub fn request_permissions() -> PermissionStatus {
     #[cfg(target_os = "macos")]
     {
-        let accessibility = imp::request_accessibility_prompt();
+        let accessibility = if imp::is_accessibility_trusted() {
+            true
+        } else {
+            imp::request_accessibility_prompt()
+        };
         let input_monitoring = if imp::is_input_monitoring_granted() {
             true
         } else {
             imp::request_input_monitoring()
         };
+        imp::request_microphone_if_not_determined();
+        let microphone = imp::is_microphone_authorized();
         PermissionStatus {
             accessibility,
             input_monitoring,
+            microphone,
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -102,6 +147,37 @@ pub fn request_permissions() -> PermissionStatus {
         PermissionStatus {
             accessibility: true,
             input_monitoring: true,
+            microphone: true,
         }
+    }
+}
+
+/// Open macOS System Settings directly to the requested Privacy & Security pane
+/// without triggering additional OS permission popups.
+pub fn open_permission_settings(section: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let url = match section {
+            "accessibility" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            "input_monitoring" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            }
+            "microphone" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            _ => "x-apple.systempreferences:com.apple.preference.security?Privacy",
+        };
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = section;
+        Ok(())
     }
 }

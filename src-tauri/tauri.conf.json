@@ -30,11 +30,11 @@
         "acceptFirstMouse": false
       },
       {
-        "label": "setup",
-        "title": "Koe — モデルのセットアップ",
-        "url": "index.html?view=setup",
-        "width": 520,
-        "height": 468,
+        "label": "settings",
+        "title": "Koe — 設定",
+        "url": "index.html?view=settings",
+        "width": 700,
+        "height": 560,
         "resizable": false,
         "center": true,
         "visible": false

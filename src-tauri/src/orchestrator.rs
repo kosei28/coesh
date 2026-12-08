@@ -3,14 +3,14 @@ use crate::asr::{
 };
 use crate::audio::capture::AudioCapture;
 use crate::audio::vad::{NaturalSegmenter, SegmentEvent};
-use crate::config::{save_config, AppConfig, InputConfig, ShortcutConfig};
+use crate::config::{save_config, ActiveShortcuts, AppConfig, InputConfig, ShortcutConfig};
 use crate::llm::{build_llm_provider, EditRequest, EditTurn, LlmProvider, StreamEvent};
 use crate::macos::hotkey::{
     HotkeyEvent, INTERCEPT_ESC_ONLY, INTERCEPT_NONE, INTERCEPT_REVIEW, INTERCEPT_VOICE_INPUT,
 };
 use crate::macos::overlay::{hide_overlay, show_overlay_without_focus};
 use crate::macos::paste::insert_text_into_active_field;
-use crate::macos::permissions::{check_permissions, PermissionStatus};
+use crate::macos::permissions::{check_permissions, request_permissions, PermissionStatus};
 use crate::macos::selection::get_selected_text;
 use crate::models::{
     build_setup_state, download_asr_model, download_llm_model, is_asr_model_ready,
@@ -27,6 +27,15 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{error, info, warn};
 
 pub const HUD_EVENT_NAME: &str = "koe:hud-state";
+pub const SETTINGS_TAB_EVENT_NAME: &str = "koe:settings-tab";
+pub const SHORTCUT_CAPTURED_EVENT_NAME: &str = "koe:shortcut-captured";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedShortcutPayload {
+    pub target: String,
+    pub shortcut: ShortcutConfig,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -96,7 +105,7 @@ struct PendingEditSession {
 pub struct AppOrchestrator {
     app: AppHandle,
     config: RwLock<AppConfig>,
-    shortcut: Arc<RwLock<ShortcutConfig>>,
+    shortcuts: Arc<RwLock<ActiveShortcuts>>,
     asr: RwLock<Arc<dyn AsrProvider>>,
     llm: RwLock<Arc<dyn LlmProvider>>,
     hud: RwLock<HudState>,
@@ -109,11 +118,17 @@ pub struct AppOrchestrator {
     /// the shortcut again during polishing preserves the pre-polish text and appends new speech.
     in_flight_polish_source: parking_lot::Mutex<Option<String>>,
     key_intercept: Arc<AtomicU8>,
+    capture_active: Arc<AtomicBool>,
+    capture_target: parking_lot::Mutex<Option<String>>,
     session_seq: AtomicU64,
 }
 
 impl AppOrchestrator {
-    pub fn new(app: AppHandle, cfg: AppConfig, shortcut: Arc<RwLock<ShortcutConfig>>) -> Arc<Self> {
+    pub fn new(
+        app: AppHandle,
+        cfg: AppConfig,
+        shortcuts: Arc<RwLock<ActiveShortcuts>>,
+    ) -> Arc<Self> {
         let asr = build_asr_provider(&cfg.asr);
         let llm = build_llm_provider(&cfg.llm);
         let perms = check_permissions();
@@ -135,13 +150,13 @@ impl AppOrchestrator {
             error_message: None,
             asr_ready: is_asr_model_ready(&cfg.asr),
             llm_ready: is_llm_model_ready(&cfg.llm),
-            permissions_ok: perms.accessibility && perms.input_monitoring,
+            permissions_ok: perms.accessibility && perms.input_monitoring && perms.microphone,
         };
 
         Arc::new(Self {
             app,
             config: RwLock::new(cfg),
-            shortcut,
+            shortcuts,
             asr: RwLock::new(asr),
             llm: RwLock::new(llm),
             hud: RwLock::new(hud),
@@ -152,12 +167,28 @@ impl AppOrchestrator {
             pending_edit: parking_lot::Mutex::new(None),
             in_flight_polish_source: parking_lot::Mutex::new(None),
             key_intercept: Arc::new(AtomicU8::new(INTERCEPT_NONE)),
+            capture_active: Arc::new(AtomicBool::new(false)),
+            capture_target: parking_lot::Mutex::new(None),
             session_seq: AtomicU64::new(0),
         })
     }
 
     pub fn key_intercept_mode(&self) -> Arc<AtomicU8> {
         Arc::clone(&self.key_intercept)
+    }
+
+    pub fn capture_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.capture_active)
+    }
+
+    pub fn start_shortcut_capture(&self, target: String) {
+        *self.capture_target.lock() = Some(target);
+        self.capture_active.store(true, Ordering::Release);
+    }
+
+    pub fn cancel_shortcut_capture(&self) {
+        self.capture_active.store(false, Ordering::Release);
+        *self.capture_target.lock() = None;
     }
 
     pub fn current_config(&self) -> AppConfig {
@@ -176,17 +207,24 @@ impl AppOrchestrator {
         self.setup.read().clone()
     }
 
-    pub fn open_setup_window(&self) {
+    pub fn open_settings_window(&self, tab: Option<&str>) {
         let state = self.current_setup_state();
         let _ = self.app.emit(SETUP_EVENT_NAME, state);
-        if let Some(win) = self.app.get_webview_window("setup") {
+        if let Some(target_tab) = tab {
+            let _ = self.app.emit(SETTINGS_TAB_EVENT_NAME, target_tab);
+        }
+        if let Some(win) = self.app.get_webview_window("settings") {
             let _ = win.show();
             let _ = win.set_focus();
         }
     }
 
+    pub fn open_setup_window(&self) {
+        self.open_settings_window(Some("models"));
+    }
+
     pub fn dismiss_setup_window(&self) {
-        if let Some(win) = self.app.get_webview_window("setup") {
+        if let Some(win) = self.app.get_webview_window("settings") {
             let _ = win.hide();
         }
     }
@@ -313,11 +351,30 @@ impl AppOrchestrator {
     }
 
     /// Hot-swap shortcut, ASR provider, and/or LLM provider and persist `config.json`.
+    /// Only rebuilds ASR/LLM runtime instances when provider/model/path/endpoint/key actually change,
+    /// so tweaking UI, reasoning, prompts, or shortcut settings never drops loaded Metal GPU models.
     pub fn update_config(&self, new_cfg: AppConfig) -> anyhow::Result<AppConfig> {
+        let prev_cfg = self.config.read().clone();
         save_config(&new_cfg)?;
-        *self.shortcut.write() = new_cfg.shortcut.clone();
-        *self.asr.write() = build_asr_provider(&new_cfg.asr);
-        *self.llm.write() = build_llm_provider(&new_cfg.llm);
+        *self.shortcuts.write() = ActiveShortcuts::from_config(&new_cfg);
+
+        let asr_runtime_changed = prev_cfg.asr.provider != new_cfg.asr.provider
+            || prev_cfg.asr.model != new_cfg.asr.model
+            || prev_cfg.asr.local_model_dir != new_cfg.asr.local_model_dir
+            || prev_cfg.asr.endpoint != new_cfg.asr.endpoint
+            || prev_cfg.asr.api_key != new_cfg.asr.api_key;
+        if asr_runtime_changed {
+            *self.asr.write() = build_asr_provider(&new_cfg.asr);
+        }
+
+        let llm_runtime_changed = prev_cfg.llm.provider != new_cfg.llm.provider
+            || prev_cfg.llm.model != new_cfg.llm.model
+            || prev_cfg.llm.local_model_path != new_cfg.llm.local_model_path
+            || prev_cfg.llm.endpoint != new_cfg.llm.endpoint
+            || prev_cfg.llm.api_key != new_cfg.llm.api_key;
+        if llm_runtime_changed {
+            *self.llm.write() = build_llm_provider(&new_cfg.llm);
+        }
 
         {
             let mut hud = self.hud.write();
@@ -325,7 +382,9 @@ impl AppOrchestrator {
             hud.asr_model_label = short_asr_label(&new_cfg.asr.model);
             hud.llm_model_label = short_llm_label(&new_cfg.llm.model);
         }
-        *self.setup.write() = build_setup_state(&new_cfg.asr, &new_cfg.llm);
+        if !self.download_running.load(Ordering::Acquire) {
+            *self.setup.write() = build_setup_state(&new_cfg.asr, &new_cfg.llm);
+        }
         *self.config.write() = new_cfg.clone();
         self.emit_hud();
         self.emit_setup();
@@ -342,7 +401,7 @@ impl AppOrchestrator {
             let mut hud = self.hud.write();
             hud.asr_ready = asr_health.ready;
             hud.llm_ready = llm_health.ready;
-            hud.permissions_ok = perms.accessibility && perms.input_monitoring;
+            hud.permissions_ok = perms.accessibility && perms.input_monitoring && perms.microphone;
         }
         self.emit_hud();
 
@@ -367,20 +426,44 @@ impl AppOrchestrator {
                     HotkeyEvent::Released => orch.on_hotkey_released().await,
                     HotkeyEvent::ConfirmEdit => orch.on_confirm_edit().await,
                     HotkeyEvent::CancelEdit => orch.on_cancel_edit().await,
+                    HotkeyEvent::Captured(shortcut) => {
+                        if let Some(target) = orch.capture_target.lock().take() {
+                            let _ = orch.app.emit(
+                                SHORTCUT_CAPTURED_EVENT_NAME,
+                                CapturedShortcutPayload { target, shortcut },
+                            );
+                        }
+                    }
                 }
             }
         });
 
-        // 2. Startup check: open setup confirmation dialog if embedded models are missing,
-        // otherwise preload embedded ASR into memory for instant first dictation.
+        // 2. Startup check: register any missing macOS permissions automatically, open the
+        // unified Settings window when configured (or when embedded models are missing),
+        // and preload ready embedded models in the background.
         let orch_boot = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(350)).await;
+            let perms = request_permissions();
+            let cfg = orch_boot.current_config();
             let st = orch_boot.current_setup_state();
             if st.needs_download {
-                info!("Embedded models missing; opening first-launch download confirmation dialog");
-                orch_boot.open_setup_window();
+                info!("Embedded models missing; opening Settings window on Models tab");
+                orch_boot.open_settings_window(Some("models"));
             } else {
+                if cfg.open_settings_on_startup {
+                    let initial_tab =
+                        if !perms.accessibility || !perms.input_monitoring || !perms.microphone {
+                            "permissions"
+                        } else {
+                            "general"
+                        };
+                    info!(
+                        initial_tab,
+                        "Opening Settings window on startup (open_settings_on_startup = true)"
+                    );
+                    orch_boot.open_settings_window(Some(initial_tab));
+                }
                 let asr = orch_boot.asr.read().clone();
                 if let Err(err) = asr.preload().await {
                     warn!("Background ASR preload failed: {err}");

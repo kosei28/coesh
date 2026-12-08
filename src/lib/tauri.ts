@@ -3,12 +3,20 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   INITIAL_HUD_STATE,
   INITIAL_SETUP_STATE,
+  type AppConfig,
+  type CapturedShortcutPayload,
   type HudState,
+  type PermissionStatus,
+  type SettingsTabId,
   type SetupState,
+  type ShortcutTarget,
+  type SystemStatus,
 } from "../types/hud.ts";
 
 export const HUD_EVENT_NAME = "koe:hud-state";
 export const SETUP_EVENT_NAME = "koe:setup-state";
+export const SETTINGS_TAB_EVENT_NAME = "koe:settings-tab";
+export const SHORTCUT_CAPTURED_EVENT_NAME = "koe:shortcut-captured";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -116,4 +124,162 @@ export async function updateOverlayCardRect(
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("update_overlay_card_rect", { left, top, width, height });
+}
+
+export async function fetchConfig(): Promise<AppConfig> {
+  if (!isTauriRuntime()) {
+    return {
+      open_settings_on_startup: true,
+      shortcut: { kind: "modifier_only", modifier: "right_option" },
+      confirm_shortcut: { kind: "key_combo", keycode: 36, modifiers: [] },
+      cancel_shortcut: { kind: "key_combo", keycode: 53, modifiers: [] },
+      asr: {
+        provider: "embedded_cohere_nano",
+        model: "CohereLabs/cohere-transcribe-2.0-nano",
+        language: "ja",
+        output_mode: "clean",
+        local_model_dir: null,
+        hf_repo: null,
+        endpoint: "http://127.0.0.1:18421",
+        api_key: null,
+      },
+      llm: {
+        provider: "embedded_llama_cpp",
+        model: "gemma-4-E4B-it",
+        local_model_path: null,
+        gguf_url: null,
+        endpoint: "http://127.0.0.1:11434",
+        api_key: null,
+        temperature: 0.2,
+        edit_reasoning: true,
+        polish_reasoning: false,
+        reasoning_budget_tokens: 256,
+        polish_dictation: true,
+        edit_system_prompt: "",
+        polish_system_prompt: "",
+      },
+      vad: {
+        speech_rms_threshold: 0.003,
+        min_speech_ms: 200,
+        max_chunk_ms: 35000,
+        split_search_window_ms: 5000,
+        provisional_interval_ms: 400,
+      },
+      input: {
+        clipboard_fallback_for_selection: true,
+        restore_clipboard: true,
+        paste_delay_ms: 110,
+      },
+    };
+  }
+  return invoke<AppConfig>("get_config");
+}
+
+export async function fetchDefaultConfig(): Promise<AppConfig> {
+  if (!isTauriRuntime()) {
+    return fetchConfig();
+  }
+  return invoke<AppConfig>("get_default_config");
+}
+
+export async function saveConfig(config: AppConfig): Promise<AppConfig> {
+  if (!isTauriRuntime()) return config;
+  return invoke<AppConfig>("update_config", { config });
+}
+
+export async function fetchSystemStatus(): Promise<SystemStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      permissions: {
+        accessibility: true,
+        input_monitoring: true,
+        microphone: true,
+      },
+      asr: {
+        ready: true,
+        provider: "embedded_cohere_nano",
+        model: "CohereLabs/cohere-transcribe-2.0-nano",
+        detail: "Loaded (Metal)",
+      },
+      llm: {
+        ready: true,
+        provider: "embedded_llama_cpp",
+        model: "gemma-4-E4B-it",
+        detail: "Loaded (Metal)",
+      },
+      configPath: "~/Library/Application Support/com.koe.app/config.json",
+    };
+  }
+  return invoke<SystemStatus>("get_system_status");
+}
+
+export async function checkMacosPermissions(): Promise<PermissionStatus> {
+  if (!isTauriRuntime()) {
+    return { accessibility: true, input_monitoring: true, microphone: true };
+  }
+  return invoke<PermissionStatus>("check_macos_permissions");
+}
+
+export async function requestMacosPermissions(): Promise<PermissionStatus> {
+  if (!isTauriRuntime()) {
+    return { accessibility: true, input_monitoring: true, microphone: true };
+  }
+  return invoke<PermissionStatus>("request_macos_permissions");
+}
+
+export async function openMacosPermissionSettings(
+  section: "accessibility" | "input_monitoring" | "microphone",
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_macos_permission_settings", { section });
+}
+
+export async function openConfigFile(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_config_file");
+}
+
+export async function subscribeSettingsTab(
+  handler: (tab: SettingsTabId) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<string>(SETTINGS_TAB_EVENT_NAME, (event) => {
+    const val = event.payload;
+    if (
+      val === "general" ||
+      val === "voice" ||
+      val === "models" ||
+      val === "permissions"
+    ) {
+      handler(val);
+    }
+  });
+}
+
+export async function startShortcutCapture(
+  target: ShortcutTarget,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("start_shortcut_capture", { target });
+}
+
+export async function cancelShortcutCapture(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("cancel_shortcut_capture");
+}
+
+export async function subscribeShortcutCaptured(
+  handler: (payload: CapturedShortcutPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<CapturedShortcutPayload>(
+    SHORTCUT_CAPTURED_EVENT_NAME,
+    (event) => {
+      handler(event.payload);
+    },
+  );
 }

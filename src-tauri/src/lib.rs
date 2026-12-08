@@ -7,10 +7,12 @@ pub mod models;
 pub mod orchestrator;
 pub mod tray;
 
-use crate::config::{config_path, load_or_create_config, AppConfig};
+use crate::config::{config_path, load_or_create_config, ActiveShortcuts, AppConfig};
 use crate::macos::hotkey::{spawn_hotkey_listener, HotkeyEvent};
 use crate::macos::overlay::{configure_non_activating_overlay, set_overlay_card_rect};
-use crate::macos::permissions::{request_permissions, PermissionStatus};
+use crate::macos::permissions::{
+    check_permissions, open_permission_settings, request_permissions, PermissionStatus,
+};
 use crate::models::SetupState;
 use crate::orchestrator::{AppOrchestrator, HudState, SystemStatus};
 use parking_lot::RwLock;
@@ -47,6 +49,26 @@ fn start_model_download(state: State<'_, AppState>) -> Result<SetupState, String
 #[tauri::command]
 fn dismiss_setup(state: State<'_, AppState>) {
     state.orchestrator.dismiss_setup_window();
+}
+
+#[tauri::command]
+fn open_settings_window(state: State<'_, AppState>, tab: Option<String>) {
+    state.orchestrator.open_settings_window(tab.as_deref());
+}
+
+#[tauri::command]
+fn get_default_config() -> AppConfig {
+    AppConfig::default()
+}
+
+#[tauri::command]
+fn start_shortcut_capture(state: State<'_, AppState>, target: String) {
+    state.orchestrator.start_shortcut_capture(target);
+}
+
+#[tauri::command]
+fn cancel_shortcut_capture(state: State<'_, AppState>) {
+    state.orchestrator.cancel_shortcut_capture();
 }
 
 #[tauri::command]
@@ -93,8 +115,18 @@ async fn get_system_status(state: State<'_, AppState>) -> Result<SystemStatus, S
 }
 
 #[tauri::command]
+fn check_macos_permissions() -> PermissionStatus {
+    check_permissions()
+}
+
+#[tauri::command]
 fn request_macos_permissions() -> PermissionStatus {
     request_permissions()
+}
+
+#[tauri::command]
+fn open_macos_permission_settings(section: String) -> Result<(), String> {
+    open_permission_settings(&section)
 }
 
 #[tauri::command]
@@ -162,7 +194,7 @@ pub fn run() {
         .init();
 
     let cfg = load_or_create_config();
-    let shortcut = Arc::new(RwLock::new(cfg.shortcut.clone()));
+    let shortcuts = Arc::new(RwLock::new(ActiveShortcuts::from_config(&cfg)));
 
     let app = tauri::Builder::default()
         .setup(move |app| {
@@ -173,26 +205,29 @@ pub fn run() {
                 configure_non_activating_overlay(&overlay);
             }
 
-            // Hide instead of destroying the setup window when user clicks the close button
-            if let Some(setup_win) = app.get_webview_window("setup") {
-                let win_clone = setup_win.clone();
-                setup_win.on_window_event(move |event| {
+            let orchestrator =
+                AppOrchestrator::new(app.handle().clone(), cfg.clone(), Arc::clone(&shortcuts));
+
+            // Hide instead of destroying the Settings window when user clicks the close button
+            if let Some(settings_win) = app.get_webview_window("settings") {
+                let win_clone = settings_win.clone();
+                let orch_close = Arc::clone(&orchestrator);
+                settings_win.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
+                        orch_close.cancel_shortcut_capture();
                         let _ = win_clone.hide();
                     }
                 });
             }
 
-            let orchestrator =
-                AppOrchestrator::new(app.handle().clone(), cfg.clone(), Arc::clone(&shortcut));
-
             tray::setup_tray(app, Arc::clone(&orchestrator))?;
 
             let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel::<HotkeyEvent>();
             if let Err(err) = spawn_hotkey_listener(
-                Arc::clone(&shortcut),
+                Arc::clone(&shortcuts),
                 orchestrator.key_intercept_mode(),
+                orchestrator.capture_active_flag(),
                 hotkey_tx,
             ) {
                 warn!("Global hotkey listener could not start yet: {err}");
@@ -219,13 +254,19 @@ pub fn run() {
             get_setup_state,
             start_model_download,
             dismiss_setup,
+            open_settings_window,
             confirm_edit,
             cancel_edit,
             update_overlay_card_rect,
             get_config,
+            get_default_config,
             update_config,
+            start_shortcut_capture,
+            cancel_shortcut_capture,
             get_system_status,
+            check_macos_permissions,
             request_macos_permissions,
+            open_macos_permission_settings,
             open_config_file,
         ])
         .build(tauri::generate_context!())

@@ -329,9 +329,7 @@ export function VoiceHud(props: VoiceHudProps) {
               >
                 <span>{props.state.committedText}</span>
                 <Show when={props.state.provisionalText.length > 0}>
-                  <span class={css({ color: "fg.provisional" })}>
-                    {props.state.provisionalText}
-                  </span>
+                  <span>{props.state.provisionalText}</span>
                 </Show>
               </Match>
 
