@@ -1,0 +1,35 @@
+{
+  "name": "koe",
+  "private": true,
+  "version": "0.1.0",
+  "description": "macOS push-to-talk voice dictation & AI text editing app (Cohere Transcribe 2 Nano + Gemma 4 E4B)",
+  "type": "module",
+  "packageManager": "pnpm@12.17.0",
+  "scripts": {
+    "prepare": "panda codegen",
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
+  },
+  "dependencies": {
+    "@solidjs/web": "^2.0.5",
+    "@tauri-apps/api": "^2.13.0",
+    "@ui-sdk/core": "0.1.0-beta.24",
+    "@ui-sdk/solid": "0.1.0-beta.24",
+    "lucide": "^1.88.0",
+    "solid-js": "^2.0.5"
+  },
+  "devDependencies": {
+    "@pandacss/dev": "^2.6.0",
+    "@pandacss/preset-base": "^2.6.0",
+    "@pandacss/preset-panda": "^2.6.0",
+    "@pandacss/vite": "^2.6.0",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@tauri-apps/cli": "^2.13.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}
