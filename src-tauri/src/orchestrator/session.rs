@@ -411,8 +411,8 @@ impl AppOrchestrator {
         let (tail_samples, tail_already_covered) = {
             let mut buf = rolling_audio.lock();
             let uncovered = buf.uncovered_tail();
-            let has_text = streaming.lock().has_any_text();
-            let covered = has_text
+            let can_skip = streaming.lock().can_skip_final_asr();
+            let covered = can_skip
                 && uncovered.len() <= 8_000
                 && !slice_has_speech(uncovered, cfg.vad.speech_rms_threshold);
             (buf.take_all(), covered)
