@@ -1,24 +1,26 @@
 # coesh
 
-Apple Silicon macOS 向けのプッシュトゥトーク音声入力 & AI テキスト編集アプリ（**純 Rust + Apple Metal 4.0 ランタイム完全組み込み**・メニューバー常駐・フローティング HUD）。
+Apple Silicon macOS 向けの Push-to-Talk 音声入力 & LLM テキスト編集アプリ（**純 Rust + Apple Metal 4.0 ランタイム完全組み込み**・メニューバー常駐・フローティング HUD）。
 
-外部の Python や推論サーバーは不要で、初回起動時にモデルをダウンロードするだけでローカル完結・オフラインで動作します。必要に応じて OpenAI 互換 API への切り替えにも対応しています。
+外部の Python や推論サーバーは不要で、初回起動時にモデルをダウンロードするだけでローカル完結・オフラインで動作します。必要に応じて複数の OpenAI 互換 API モデルを登録し、用途ごとに使い分けることもできます。
 
 ## 主な機能
 
 - **純 Rust + Apple Metal 4.0 ネイティブ推論（完全組み込み）**
-  - **ASR**: Apple Silicon 向け自作 Metal 4.0 コンピュートカーネルにより、公式 **Cohere Transcribe 2 Nano (`450M`, 推奨)** および **Cohere Transcribe 2 (`2B`, 高精度)** の `safetensors` を初回ロード時に GPU 上で INT8 / Q4 ゼロコピー `mmap` キャッシュへ自動変換して実行します。
+  - **ASR**: Apple Silicon 向け自作 Metal 4.0 コンピュートカーネルにより、公式 **Cohere Transcribe 2 (`2B`, 高精度)** および **Cohere Transcribe 2 Nano (`450M`, 推奨)** の `safetensors` を初回ロード時に GPU 上で INT8 / Q4 ゼロコピー `mmap` キャッシュへ自動変換して実行します。
   - **LLM**: Apple Silicon 向け自作 Metal 4.0 推論エンジンにより、Google 公式 **Gemma 4 E4B QAT (`gemma-4-E4B_q4_0-it.gguf`)** をゼロコピー `mmap` で実行します。発話中の投機的 KV プリフィル（Longest Common Prefix 再利用）と、ロスレス Prompt Lookup デコーディングを備えています。
   - モデルのダウンロードはレジューム対応（`.part` ファイル保持）で `~/Library/Application Support/coesh/models/` に保存されます。
-- **プッシュトゥトーク音声入力 & Speech Horizon ストリーミング確定**
-  - macOS `CGEventTap` により、ホットキー（デフォルト: `Right ⌥ Option`）を押している間だけ録音・リアルタイム認識し、離すと確定テキストをアクティブな入力欄へ自動入力します。
+- **Push-to-Talk 音声入力 & Speech Horizon ストリーミング確定**
+  - macOS `CGEventTap` により、Push-to-Talk キー（デフォルト: `右 ⌥ Option`）を押している間だけ録音・リアルタイム認識し、離すと確定テキストをアクティブな入力欄へ自動入力します。
   - デコーダのクロスアテンションから抽出したトークン単位タイムスタンプと LocalAgreement-2 により、環境雑音に左右されず自然な文・節の切れ目や発話終了で確定します。
-  - オプションでローカル LLM によるリアルタイム整形（Dictation Polish）を有効にできます。
-- **選択テキストの音声指示 AI 編集（Edit Mode）**
-  - テキストを選択した状態でホットキーを押すと、前後コンテキストとともに選択テキストを LLM へ渡し、音声指示による書き換え結果をフローティング HUD にストリーミング表示します。
-  - プレビュー確認後に `Return` で確定、`Esc` でキャンセル、再度ホットキーで追加の修正指示（マルチターン編集）を行えます。
-- **OpenAI 互換 API 対応**
-  - ASR・LLM それぞれ、組み込み Metal 4.0 ランタイムと OpenAI 互換 API（`/v1/audio/transcriptions`, `/v1/chat/completions`）を個別に切り替えられます。
+  - テキスト入力は Accessibility API による直接読み書きを優先し、非対応アプリではクリップボード経由（履歴ツール除外マーカー付与・全タイプ復元対応）または直接 Unicode キー入力にフォールバックします。
+- **LLM による音声入力の整形 & 選択テキストの音声編集**
+  - **音声入力の整形**: 認識したテキストを LLM で整えてから入力します。
+  - **テキスト編集**: テキストを選択した状態で話しかけると、前後コンテキストとともに選択テキストを書き換え、フローティング HUD にストリーミング表示します。`Return` で確定、`Esc` でキャンセル、再度 Push-to-Talk キーを押して追加の修正指示（マルチターン編集）を行えます。
+  - 整形・編集それぞれ独立して ON/OFF、使用モデル、前後コンテキスト参照、Reasoning、思考トークン上限、Temperature、システムプロンプトを設定できます。両方オフにすれば LLM モデルなしでも動作します。
+- **複数 OpenAI 互換 API モデルの登録 & 用途別選択**
+  - **モデル**タブでローカルモデルのダウンロード・削除と、複数の OpenAI 互換 API モデル（OpenAI、Ollama、LM Studio など）の追加・編集・削除を一元管理できます。
+  - 実際に使用するモデルは **一般**（音声認識）・**LLM**（整形 / テキスト編集）の各タブから個別に選択できます。
 
 ## 技術スタック
 
@@ -33,10 +35,10 @@ src/                              # Solid 2 + Panda CSS フロントエンド
 ├── types/                        # Tauri IPC 型定義（config / hud / models）
 ├── lib/                          # Tauri IPC クライアント・モック・ショートカット整形
 └── components/
-    ├── VoiceHud.tsx              # フローティング音声・AI 編集 HUD
+    ├── VoiceHud.tsx              # フローティング音声・テキスト編集 HUD
     ├── WaveformMeter.tsx         # リアルタイム音声波形メーター
     ├── SettingsWindow.tsx        # サイドバータブ付き設定ウィンドウ
-    └── settings/                 # 設定タブ群（General / AI / Models / Permissions）
+    └── settings/                 # 設定タブ群（General / LLM / Models / Permissions）
 
 src-tauri/src/                    # Rust + Metal 4.0 バックエンド
 ├── lib.rs                        # Tauri アプリ初期化・トレイ・コマンド登録
@@ -52,8 +54,8 @@ src-tauri/src/                    # Rust + Metal 4.0 バックエンド
 │   ├── gguf/                     # ゼロコピー GGUF v2/v3 パーサ & Gemma 4 BPE トークナイザ
 │   ├── gemma4/                   # Gemma 4 E4B Metal 4.0 推論エンジン & 投機的プリフィル
 │   └── openai_compat.rs          # OpenAI 互換 LLM ストリーミングクライアント
-├── orchestrator/                 # セッション制御・モデルプリロード・AI 編集フロー
-└── macos/                        # CGEventTap ホットキー・AX 選択取得・ペースト・HUD 制御
+├── orchestrator/                 # セッション制御・モデルプリロード・LLM 編集フロー
+└── macos/                        # CGEventTap ホットキー・AX 読み書き・ペースト・自動起動・HUD 制御
 ```
 
 ## 開発・テスト
@@ -73,10 +75,10 @@ pnpm tauri:dev
 
 初回起動時は以下のセットアップが必要です：
 
-1. **モデルタブ**から組み込みモデル（Cohere Transcribe 2 Nano / Gemma 4 E4B）をダウンロード
+1. **モデル**タブからローカルモデル（Cohere Transcribe 2 / Cohere Transcribe 2 Nano / Gemma 4 E4B）をダウンロード、または外部 API モデルを追加
 2. macOS の **システム設定 → プライバシーとセキュリティ** で「アクセシビリティ」「入力監視」「マイク」を許可
 
-設定ファイルは `~/Library/Application Support/coesh/config.json` に保存され、メニューバーまたは設定ウィンドウからいつでも編集できます。
+設定ファイルは `~/Library/Application Support/coesh/config.json` に保存され、設定ウィンドウ下部の「config.json を開く」からいつでも開けます。
 
 ### ビルド・署名・インストール（`/Applications/coesh.app`）
 

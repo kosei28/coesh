@@ -1,4 +1,4 @@
-// Metal 4.0 compute kernels for Cohere Transcribe 2 (Nano 450M & 2B).
+// Metal 4.0 compute kernels for Cohere Transcribe 2 (2B & Nano 450M).
 //
 // - GPU 512-point Radix-2 FFT + sparse Slaney mel filterbank + standardization.
 // - Per-row symmetric INT8 encoder GEMMs via Metal 4 mpp::tensor_ops::matmul2d with fused epilogues.

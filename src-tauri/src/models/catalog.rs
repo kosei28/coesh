@@ -50,19 +50,6 @@ pub struct LlmModelSpec {
     pub total_bytes: u64,
 }
 
-pub const COHERE_NANO_SPEC: AsrModelSpec = AsrModelSpec {
-    id: "cohere-transcribe-2.0-nano",
-    model_key: OFFICIAL_COHERE_NANO_REPO,
-    repo: OFFICIAL_COHERE_NANO_REPO,
-    dir_name: "cohere-transcribe-2.0-nano",
-    display_name: "Cohere Transcribe 2 Nano",
-    short_label: "Cohere Nano",
-    spec_label: "450M · 高速",
-    description: "省メモリで高速に認識（推奨）",
-    weights_bytes: OFFICIAL_COHERE_NANO_WEIGHTS_BYTES,
-    total_bytes: OFFICIAL_COHERE_NANO_TOTAL_BYTES,
-};
-
 pub const COHERE_FULL_SPEC: AsrModelSpec = AsrModelSpec {
     id: "cohere-transcribe-2.0",
     model_key: OFFICIAL_COHERE_FULL_REPO,
@@ -74,6 +61,19 @@ pub const COHERE_FULL_SPEC: AsrModelSpec = AsrModelSpec {
     description: "長文や専門用語に強い高精度モデル（INT8 / Q4）",
     weights_bytes: OFFICIAL_COHERE_FULL_WEIGHTS_BYTES,
     total_bytes: OFFICIAL_COHERE_FULL_TOTAL_BYTES,
+};
+
+pub const COHERE_NANO_SPEC: AsrModelSpec = AsrModelSpec {
+    id: "cohere-transcribe-2.0-nano",
+    model_key: OFFICIAL_COHERE_NANO_REPO,
+    repo: OFFICIAL_COHERE_NANO_REPO,
+    dir_name: "cohere-transcribe-2.0-nano",
+    display_name: "Cohere Transcribe 2 Nano",
+    short_label: "Cohere Nano",
+    spec_label: "450M · 高速",
+    description: "省メモリで高速に認識（推奨）",
+    weights_bytes: OFFICIAL_COHERE_NANO_WEIGHTS_BYTES,
+    total_bytes: OFFICIAL_COHERE_NANO_TOTAL_BYTES,
 };
 
 pub const GEMMA_4_E4B_SPEC: LlmModelSpec = LlmModelSpec {
@@ -89,7 +89,7 @@ pub const GEMMA_4_E4B_SPEC: LlmModelSpec = LlmModelSpec {
     total_bytes: OFFICIAL_GEMMA_TOTAL_BYTES,
 };
 
-pub const ASR_MODEL_SPECS: &[AsrModelSpec] = &[COHERE_NANO_SPEC, COHERE_FULL_SPEC];
+pub const ASR_MODEL_SPECS: &[AsrModelSpec] = &[COHERE_FULL_SPEC, COHERE_NANO_SPEC];
 pub const LLM_MODEL_SPECS: &[LlmModelSpec] = &[GEMMA_4_E4B_SPEC];
 
 pub fn find_asr_spec_by_id(id: &str) -> Option<AsrModelSpec> {
