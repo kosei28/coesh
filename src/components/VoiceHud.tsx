@@ -167,7 +167,7 @@ export function VoiceHud(props: VoiceHudProps) {
             borderWidth: "1px",
             borderStyle: "solid",
             borderColor: "surface.hudBorder",
-            backdropFilter: "blur(28px) saturate(180%)",
+            transform: "translateZ(0)",
             boxShadow:
               "0 14px 30px -6px rgba(0, 0, 0, 0.36), 0 4px 10px -2px rgba(0, 0, 0, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.10)",
             padding: "14px 16px",
